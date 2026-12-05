@@ -101,6 +101,14 @@ TABLES: dict[str, OlistTable] = {
             "payment_value": pl.Decimal(12, 2),
         },
     ),
+    "geolocation": OlistTable(
+        "olist_geolocation_dataset.csv",
+        {
+            "geolocation_zip_code_prefix": pl.String,
+            "geolocation_lat": pl.Float64,
+            "geolocation_lng": pl.Float64,
+        },
+    ),
     "reviews": OlistTable(
         "olist_order_reviews_dataset.csv",
         {

@@ -30,6 +30,15 @@ CREATE TABLE shop.customers (
     deleted_at         timestamptz
 );
 
+-- Reference data: one map point per zip-code prefix (from Olist's location file).
+CREATE TABLE shop.zip_codes (
+    zip_prefix text PRIMARY KEY,
+    lat        double precision NOT NULL,
+    lng        double precision NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    deleted_at timestamptz
+);
+
 CREATE TABLE shop.sellers (
     seller_id  text PRIMARY KEY,
     zip_prefix text,
@@ -126,7 +135,7 @@ DO $$
 DECLARE t text;
 BEGIN
     FOREACH t IN ARRAY ARRAY[
-        'customers', 'sellers', 'products', 'orders',
+        'zip_codes', 'customers', 'sellers', 'products', 'orders',
         'order_items', 'payments', 'reviews', 'sim_state']
     LOOP
         EXECUTE format(

@@ -1,0 +1,7 @@
+utm_source,utm_medium,channel_group,is_paid
+google,cpc,Paid search,true
+google,organic,Organic search,false
+direct,none,Direct,false
+facebook,paid_social,Paid social,true
+instagram,organic_social,Organic social,false
+email,newsletter,Email,false

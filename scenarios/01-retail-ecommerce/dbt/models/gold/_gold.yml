@@ -1,0 +1,172 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: One row per calendar day.
+    columns:
+      - name: date_key
+        data_tests: [unique, not_null]
+
+  - name: dim_customer
+    description: One row per real person (customer_unique_id), with their latest address.
+    columns:
+      - name: customer_key
+        data_tests: [unique, not_null]
+      - name: customer_unique_id
+        data_tests: [unique, not_null]
+      - name: region
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [North, Northeast, Center-West, Southeast, South, Unknown]
+
+  - name: dim_seller
+    columns:
+      - name: seller_key
+        data_tests: [unique, not_null]
+
+  - name: dim_product
+    description: >
+      Type 2 slowly changing dimension. One row per product and list-price
+      version, valid from valid_from (inclusive) to valid_to (exclusive).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [product_id, valid_from]
+    columns:
+      - name: product_key
+        data_tests: [unique, not_null]
+      - name: valid_from
+        data_tests: [not_null]
+
+  - name: dim_channel
+    columns:
+      - name: channel_key
+        data_tests: [unique, not_null]
+      - name: channel_group
+        data_tests: [not_null]
+
+  - name: fact_order_items
+    description: >
+      One row per item sold. gmv is the item price for every order placed,
+      before cancellations and without freight. net_revenue is item price plus
+      freight, and zero for canceled or unavailable orders.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [order_id, order_item_id]
+    columns:
+      - name: date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: customer_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: product_key
+        description: The product version valid when the order was placed.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_key
+      - name: seller_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_seller')
+                field: seller_key
+      - name: gmv
+        data_tests: [not_null]
+      - name: net_revenue
+        data_tests: [not_null]
+      - name: voucher_amount
+        description: The order's voucher payments, spread over its items by item price + freight.
+        data_tests: [not_null]
+      - name: distance_km
+        description: Seller to customer, between zip-code centers. Empty when a zip code has no location.
+
+  - name: fact_order_fulfillment
+    description: One row per order with its milestones, delivery performance and value.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: purchase_date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: channel_key
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_channel')
+                field: channel_key
+      - name: voucher_amount
+        description: Sum of the order's voucher payments. Not subtracted from net revenue.
+        data_tests: [not_null]
+      - name: previous_order_review_score
+        description: Review score of the customer's previous order, for the compensation analysis.
+      - name: days_vs_estimate
+        description: Delivered minus promised date, in days. Negative means early.
+      - name: late_cause
+        description: >
+          For late deliveries only. 'seller' when the seller handed the order to the
+          carrier after its shipping deadline, otherwise 'carrier'.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [seller, carrier]
+      - name: max_distance_km
+        description: Longest seller-to-customer distance among the order's items.
+
+  - name: fact_sessions
+    columns:
+      - name: session_id
+        data_tests: [unique, not_null]
+      - name: date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: channel_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_channel')
+                field: channel_key
+
+  - name: agg_daily_sales
+    description: Daily sales by product category and customer and seller region. Additive measures only.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [date_key, category, customer_region, seller_region]
+
+  - name: agg_funnel_daily
+    description: Daily website funnel by channel and device. Counts only; rates are computed in BI.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [date_key, utm_source, utm_medium, device]

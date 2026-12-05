@@ -34,6 +34,7 @@ from retail.timeline import orders_as_of, shift_frames, status_events, week_alig
 
 # Store column order per table; also the load order that respects foreign keys.
 COLUMNS = {
+    "zip_codes": ["zip_prefix", "lat", "lng"],
     "customers": ["customer_id", "customer_unique_id", "zip_prefix", "city", "state"],
     "sellers": ["seller_id", "zip_prefix", "city", "state"],
     "products": [
@@ -153,6 +154,7 @@ def prepare(olist: dict[str, pl.DataFrame], plan: BackfillPlan) -> dict[str, pl.
     )
 
     tables = {
+        "zip_codes": zip_codes(data["geolocation"]),
         "customers": data["customers"].join(
             orders.select("customer_id"), on="customer_id", how="semi"
         ),
@@ -167,6 +169,22 @@ def prepare(olist: dict[str, pl.DataFrame], plan: BackfillPlan) -> dict[str, pl.
         "order_status_history": visible_events.join(order_ids, on="order_id", how="semi"),
     }
     return {name: to_store(name, tables[name]) for name in COLUMNS}
+
+
+# Brazil's bounding box: Olist's location file has some points elsewhere in the world.
+_BRAZIL = {"lat": (-34.0, 5.5), "lng": (-74.0, -34.0)}
+
+
+def zip_codes(geolocation: pl.DataFrame) -> pl.DataFrame:
+    """One point per zip-code prefix: the median of its locations inside Brazil."""
+    lat, lng = pl.col("geolocation_lat"), pl.col("geolocation_lng")
+    return (
+        geolocation.filter(lat.is_between(*_BRAZIL["lat"]) & lng.is_between(*_BRAZIL["lng"]))
+        .group_by("geolocation_zip_code_prefix")
+        .agg(lat.median().round(6).alias("lat"), lng.median().round(6).alias("lng"))
+        .rename({"geolocation_zip_code_prefix": "zip_prefix"})
+        .sort("zip_prefix")
+    )
 
 
 def to_store(name: str, df: pl.DataFrame) -> pl.DataFrame:

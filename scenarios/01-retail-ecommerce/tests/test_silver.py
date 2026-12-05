@@ -1,10 +1,11 @@
 """End to end: replay the store and clickstream, ingest into bronze, build silver
-with dbt, then check silver against the store and the truth ledger."""
+and gold with dbt, then check both against the store and the truth ledger."""
 
 import json
 import os
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -73,6 +74,7 @@ def built(tmp_path_factory):
             "counts": {
                 t: conn.execute(f"SELECT count(*) FROM shop.{t}").fetchone()[0]
                 for t in (
+                    "zip_codes",
                     "customers",
                     "sellers",
                     "products",
@@ -84,6 +86,18 @@ def built(tmp_path_factory):
                 )
             },
             "prices": conn.execute("SELECT product_id, list_price FROM shop.products").fetchall(),
+            "revenue": conn.execute(
+                "SELECT sum(i.price), "
+                "sum(i.price + i.freight_value) FILTER "
+                "(WHERE o.status NOT IN ('canceled', 'unavailable')) "
+                "FROM shop.order_items i JOIN shop.orders o USING (order_id)"
+            ).fetchone(),
+            "vouchers": conn.execute(
+                "SELECT sum(amount) FROM shop.payments WHERE payment_type = 'voucher'"
+            ).fetchone()[0],
+            "people": conn.execute(
+                "SELECT count(DISTINCT customer_unique_id) FROM shop.customers"
+            ).fetchone()[0],
         }
         conn.execute("DROP SCHEMA IF EXISTS shop CASCADE")
     compact_all(LocalStore(root / "raw"), lake)
@@ -108,7 +122,8 @@ def rows(con, sql):
 
 
 SILVER_FOR = {
-    "customers": "silver_customers", "sellers": "silver_sellers", "products": "silver_products",
+    "zip_codes": "silver_zip_codes", "customers": "silver_customers",
+    "sellers": "silver_sellers", "products": "silver_products",
     "orders": "silver_orders", "order_items": "silver_order_items", "payments": "silver_payments",
     "reviews": "silver_reviews", "order_status_history": "silver_order_status_history",
 }  # fmt: skip
@@ -205,6 +220,92 @@ def test_purchase_events_match_orders_placed_during_the_replay(built):
     assert purchases == placed
 
 
+@pytest.mark.postgres
+def test_gold_revenue_follows_the_definitions(built):
+    """GMV counts every item placed; net revenue adds freight and drops canceled orders."""
+    con, store, _ = built
+    gmv, net = rows(con, "SELECT sum(gmv), sum(net_revenue) FROM gold.fact_order_items")[0]
+    assert (gmv, net) == store["revenue"]
+    assert net != gmv  # the two numbers really answer different questions
+
+
+@pytest.mark.postgres
+def test_gold_voucher_spend_matches_the_store(built):
+    con, store, _ = built
+    orders = rows(con, "SELECT sum(voucher_amount) FROM gold.fact_order_fulfillment")[0][0]
+    assert orders == store["vouchers"] and orders > 0
+
+
+@pytest.mark.postgres
+def test_every_sale_uses_the_list_price_in_effect_when_it_was_placed(built):
+    """Point-in-time join: rebuild each product's price timeline from the ledger."""
+    con, store, ledger = built
+    changes: dict[str, list[tuple[datetime, Decimal, Decimal]]] = {}
+    for day in ledger.days("retail"):
+        for c in ledger.truth("retail", day, "price_changes"):
+            old, new = Decimal(str(c["old_price"])), Decimal(str(c["new_price"]))
+            changes.setdefault(c["product_id"], []).append((as_naive(c["changed_at"]), old, new))
+    original = dict(store["prices"])  # never changed: today's price is the original
+    for product_id, timeline in changes.items():
+        timeline.sort()
+        original[product_id] = timeline[0][1]  # the price before the first change
+
+    def expected(product_id: str, at: datetime) -> Decimal:
+        price = original[product_id]
+        for changed_at, _, new in changes.get(product_id, []):
+            if changed_at <= at:
+                price = new
+        return price
+
+    sales = rows(
+        con,
+        "SELECT p.product_id, f.purchased_at, f.list_price_at_purchase "
+        "FROM gold.fact_order_items f JOIN gold.dim_product p USING (product_key)",
+    )
+    assert sales
+    assert all(Decimal(str(price)) == expected(pid, at) for pid, at, price in sales)
+    # the replay changed prices, so at least one product has several versions
+    assert rows(con, "SELECT count(*) FROM gold.dim_product WHERE NOT is_current")[0][0] > 0
+
+
+@pytest.mark.postgres
+def test_gold_customers_are_people_not_order_ids(built):
+    con, store, _ = built
+    assert rows(con, "SELECT count(*) FROM gold.dim_customer")[0][0] == store["people"]
+
+
+@pytest.mark.postgres
+def test_gold_has_one_fulfillment_row_and_one_session_row_each(built):
+    con, store, _ = built
+    orders = rows(con, "SELECT count(*) FROM gold.fact_order_fulfillment")[0][0]
+    assert orders == store["counts"]["orders"]
+    sessions = rows(con, "SELECT count(*) FROM gold.fact_sessions")[0][0]
+    assert sessions == rows(con, "SELECT count(*) FROM silver.silver_sessions")[0][0]
+
+
+@pytest.mark.postgres
+def test_distances_use_the_zip_code_locations(built):
+    """São Paulo to Campinas is about 80 km, to Curitiba about 340 km."""
+    con, _, _ = built
+    by_order = dict(rows(con, "SELECT order_id, max_distance_km FROM gold.fact_order_fulfillment"))
+    assert 60 < by_order["o2"] < 100  # são paulo customer, campinas seller
+    assert 300 < by_order["o1"] < 380  # two sellers: the farthest is curitiba
+    located = rows(con, "SELECT count(*) FROM silver.silver_zip_codes")[0][0]
+    assert located == 5  # the point outside Brazil is dropped; recife has none
+
+
+def as_naive(value: str | datetime) -> datetime:
+    ts = datetime.fromisoformat(value) if isinstance(value, str) else value
+    return ts.replace(tzinfo=None)
+
+
+GOLD_MODELS = {
+    "dim_date", "dim_customer", "dim_seller", "dim_product", "dim_channel",
+    "fact_order_items", "fact_order_fulfillment", "fact_sessions",
+    "agg_daily_sales", "agg_funnel_daily",
+}  # fmt: skip
+
+
 def test_dbt_project_parses_without_a_lake(tmp_path):
     """The project compiles on its own (no database needed), e.g. in CI linting."""
     env = {
@@ -219,3 +320,4 @@ def test_dbt_project_parses_without_a_lake(tmp_path):
     models = {n["name"] for n in manifest["nodes"].values() if n["resource_type"] == "model"}
     assert set(SILVER_FOR.values()) | {"silver_clickstream_events", "silver_sessions",
                                        "silver_products_history"} <= models  # fmt: skip
+    assert models >= GOLD_MODELS
