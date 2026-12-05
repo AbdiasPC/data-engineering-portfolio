@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** in progress: data sources and bronze layer done; silver layer next
+**Status:** in progress: data sources, bronze and silver done; gold layer next
 
 ## Business problem
 
@@ -30,7 +30,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Clickstream (`clickstream.py`) | Web sessions around the real orders, so the funnel reconciles with sales | Done |
 | Store extraction (`extract.py`) | Incremental extraction of every store table into bronze Parquet, with watermarks, locks and manifests | Done |
 | Clickstream compaction (`compact.py`) | Raw JSON events into one typed Parquet file per arrival day, with quarantine for bad lines | Done |
-| Silver layer | dbt models that clean, deduplicate and merge bronze | Next |
+| Silver layer (`dbt/models/silver`) | dbt on DuckDB: latest version of every store row, deduplicated events, sessions | Done |
+| Gold layer | Star schema: facts, dimensions, SCD2 products, delivery snapshot | Next |
 
 ## Run it locally
 
@@ -43,6 +44,7 @@ make db-up           # local Postgres 16 container
 make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
 make replay DAYS=30  # replay the next 30 simulated days, store and clickstream (run again to continue)
 make ingest          # extract store changes and compact the clickstream into data/lake/bronze
+make transform       # build and test the silver layer with dbt (data/warehouse/retail.duckdb)
 make test-db         # all tests, including the Postgres ones
 ```
 
@@ -127,6 +129,25 @@ data/lake/bronze/clickstream/dt=YYYY-MM-DD/_manifest.json
 - **Schema versions are unified:** version 1 events get an empty `app_version`.
 - **Bad lines are quarantined:** invalid JSON or missing required fields go to `bronze/clickstream_rejects/`, counted in the manifest, never dropped silently.
 - **Only changed days are rewritten:** each day's input files are fingerprinted. When late files arrive for a day, it's rewritten, its manifest replaced and the old Parquet file deleted. A rerun with nothing new changes nothing.
+
+### Silver layer (dbt on DuckDB)
+
+`make transform` runs `dbt build`: it builds the silver tables in a local DuckDB warehouse, `data/warehouse/retail.duckdb` (schema `silver`), and runs every data test.
+
+| Model | What it holds |
+|---|---|
+| `silver_orders`, `silver_order_items`, `silver_payments`, `silver_reviews`, `silver_customers`, `silver_sellers`, `silver_products` | The latest version of each store row (newest `updated_at`, then newest extraction), soft deletes flagged as `is_deleted` |
+| `silver_order_status_history` | Every status change once, without extraction duplicates |
+| `silver_products_history` | Every list-price version, with `price_updated_at` in simulated time (empty for the original price) |
+| `silver_clickstream_events` | One row per event: duplicates removed (keeping the first arrival), `is_late` and `copies_delivered` flags |
+| `silver_sessions` | One row per visit: channel, device, events, and funnel flags (viewed, carted, checkout, purchased) |
+
+- **Only finished runs are read:** a store extraction run counts once its manifest exists; a clickstream day only through the files its manifest lists.
+- **Tests:** unique keys (including composite ones), valid statuses and event types, every item and payment belongs to an order, every purchase event is a real order (a warning, because of the extraction lag), and no order purchased twice.
+- **Price history granularity:** a price changed twice between two extractions shows only its last version, a known limit of watermark extraction. Daily extraction after each replayed day keeps every change.
+- **Sampling:** at `CLICKSTREAM_SCALE` below 1, silver sessions include all purchases but only a sample of browsing, so conversion rates look higher than reality.
+
+To browse the warehouse in DBeaver, open `data/warehouse/retail.duckdb` with a DuckDB connection. DuckDB allows one writer at a time, so **disconnect in DBeaver before `make transform`**, or connect read-only.
 
 ### Why the store database isn't partitioned
 

@@ -238,3 +238,7 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+
+# dbt build output
+scenarios/*/dbt/target/
+scenarios/*/dbt/logs/

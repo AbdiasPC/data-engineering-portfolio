@@ -1,0 +1,221 @@
+"""End to end: replay the store and clickstream, ingest into bronze, build silver
+with dbt, then check silver against the store and the truth ledger."""
+
+import json
+import os
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import duckdb
+import psycopg
+import pytest
+
+from desim import TruthLedger
+from retail.backfill import run
+from retail.compact import compact_all
+from retail.extract import extract_all, load_config
+from retail.lake import LocalStore
+from retail.replay import replay_days
+from retail.state import LocalState
+
+DBT_DIR = Path(__file__).parents[1] / "dbt"
+TODAY = date(2026, 12, 5)
+REPLAY_DAYS = 30
+
+
+def dbt(args: list[str], env: dict[str, str]) -> None:
+    from dbt.cli.main import dbtRunner
+
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        result = dbtRunner().invoke(
+            [*args, "--project-dir", str(DBT_DIR), "--profiles-dir", str(DBT_DIR)]
+        )
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert result.success, result.exception
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("set TEST_DATABASE_URL to run Postgres tests")
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from olist_fixture import write_fixture
+
+    from retail.olist import load_olist
+
+    root = tmp_path_factory.mktemp("silver")
+    olist_dir = write_fixture(root / "olist")
+    olist = load_olist(olist_dir)
+    run(olist_dir, url, TODAY, REPLAY_DAYS, seed=2026, reset=True)
+
+    lake, state = LocalStore(root / "lake"), LocalState(root / "state")
+    ledger = TruthLedger(root / "ledger")
+    config = {name: replace(cfg, lag_seconds=0) for name, cfg in load_config().items()}
+    with psycopg.connect(url, autocommit=True) as conn:
+        extract_all(conn, state, lake, config=config)
+        for _ in range(REPLAY_DAYS):  # extract after every day, like a daily pipeline
+            replay_days(conn, olist, ledger, 1, clickstream_dir=root / "raw",
+                        clickstream_scale=1.0)  # fmt: skip
+            extract_all(conn, state, lake, config=config)
+        store = {
+            "orders": conn.execute("SELECT order_id, status FROM shop.orders").fetchall(),
+            "counts": {
+                t: conn.execute(f"SELECT count(*) FROM shop.{t}").fetchone()[0]
+                for t in (
+                    "customers",
+                    "sellers",
+                    "products",
+                    "orders",
+                    "order_items",
+                    "payments",
+                    "reviews",
+                    "order_status_history",
+                )
+            },
+            "prices": conn.execute("SELECT product_id, list_price FROM shop.products").fetchall(),
+        }
+        conn.execute("DROP SCHEMA IF EXISTS shop CASCADE")
+    compact_all(LocalStore(root / "raw"), lake)
+
+    warehouse = root / "warehouse" / "retail.duckdb"
+    warehouse.parent.mkdir()
+    env = {
+        "LAKE_PATH": str(root / "lake"),
+        "WAREHOUSE_PATH": str(warehouse),
+        "DBT_TARGET_PATH": str(root / "target"),
+        "DBT_LOG_PATH": str(root / "logs"),
+        "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+    }
+    dbt(["build"], env)
+    # same process as dbt, which keeps the file open: connect with the same (default) settings
+    with duckdb.connect(str(warehouse)) as con:
+        yield con, store, ledger
+
+
+def rows(con, sql):
+    return con.execute(sql).fetchall()
+
+
+SILVER_FOR = {
+    "customers": "silver_customers", "sellers": "silver_sellers", "products": "silver_products",
+    "orders": "silver_orders", "order_items": "silver_order_items", "payments": "silver_payments",
+    "reviews": "silver_reviews", "order_status_history": "silver_order_status_history",
+}  # fmt: skip
+
+
+@pytest.mark.postgres
+def test_silver_has_exactly_one_row_per_store_row(built):
+    con, store, _ = built
+    for table, model in SILVER_FOR.items():
+        assert rows(con, f"SELECT count(*) FROM silver.{model}")[0][0] == store["counts"][table]
+
+
+@pytest.mark.postgres
+def test_silver_orders_have_their_latest_status(built):
+    con, store, _ = built
+    assert sorted(rows(con, "SELECT order_id, status FROM silver.silver_orders")) == sorted(
+        store["orders"]
+    )
+
+
+@pytest.mark.postgres
+def test_current_prices_match_the_store(built):
+    con, store, _ = built
+    assert sorted(rows(con, "SELECT product_id, list_price FROM silver.silver_products")) == sorted(
+        store["prices"]
+    )
+
+
+@pytest.mark.postgres
+def test_price_history_has_one_version_per_ledger_change(built):
+    con, _, ledger = built
+    changes: dict[str, int] = {}
+    for day in ledger.days("retail"):
+        for change in ledger.truth("retail", day, "price_changes"):
+            changes[change["product_id"]] = changes.get(change["product_id"], 0) + 1
+    versions = dict(rows(con, "SELECT product_id, count(*) FROM silver.silver_products_history "
+                              "GROUP BY 1"))  # fmt: skip
+    assert versions == {p: 1 + changes.get(p, 0) for p in versions}
+
+
+@pytest.mark.postgres
+def test_events_and_sessions_match_the_ledger_exactly(built):
+    con, _, ledger = built
+    truth_events, truth_sessions = set(), {}
+    for day in ledger.days("retail-clickstream"):
+        truth_events |= {e["event_id"] for e in ledger.truth("retail-clickstream", day, "events")}
+        for s in ledger.truth("retail-clickstream", day, "sessions"):
+            truth_sessions[s["session_id"]] = s["converting"]
+    silver_events = {
+        r[0] for r in rows(con, "SELECT event_id FROM silver.silver_clickstream_events")
+    }
+    assert silver_events == truth_events
+    sessions = dict(rows(con, "SELECT session_id, purchased FROM silver.silver_sessions"))
+    assert sessions == truth_sessions
+
+
+@pytest.mark.postgres
+def test_duplicates_and_late_events_were_present_and_handled(built):
+    con, _, ledger = built
+    faults = [f for d in ledger.days("retail-clickstream")
+              for f in ledger.faults("retail-clickstream", d)]  # fmt: skip
+    duplicated = {f.key for f in faults if f.fault == "duplicate"}
+    delayed = {f.key for f in faults if f.fault == "delay"}
+    flagged = dict(
+        rows(
+            con,
+            "SELECT event_id, copies_delivered FROM silver.silver_clickstream_events "
+            "WHERE copies_delivered > 1",
+        )
+    )
+    late = {r[0] for r in rows(con, "SELECT event_id FROM silver.silver_clickstream_events "
+                                    "WHERE is_late")}  # fmt: skip
+    assert set(flagged) == duplicated
+    # an event delayed past the last replayed day never arrives, so it can't be flagged late
+    assert late <= delayed and late
+
+
+@pytest.mark.postgres
+def test_purchase_events_match_orders_placed_during_the_replay(built):
+    con, _, ledger = built
+    placed = {
+        o["order_id"]
+        for day in ledger.days("retail")
+        for o in ledger.truth("retail", day, "orders")
+        if o["purchased_at"].startswith(day.isoformat())  # new that day, not a status change
+    }
+    purchases = {
+        r[0]
+        for r in rows(
+            con,
+            "SELECT order_id FROM silver.silver_clickstream_events WHERE event_type = 'purchase'",
+        )
+    }
+    assert purchases == placed
+
+
+def test_dbt_project_parses_without_a_lake(tmp_path):
+    """The project compiles on its own (no database needed), e.g. in CI linting."""
+    env = {
+        "LAKE_PATH": str(tmp_path / "lake"),
+        "WAREHOUSE_PATH": str(tmp_path / "w.duckdb"),
+        "DBT_TARGET_PATH": str(tmp_path / "target"),
+        "DBT_LOG_PATH": str(tmp_path / "logs"),
+        "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+    }
+    dbt(["parse"], env)
+    manifest = json.loads((tmp_path / "target" / "manifest.json").read_text())
+    models = {n["name"] for n in manifest["nodes"].values() if n["resource_type"] == "model"}
+    assert set(SILVER_FOR.values()) | {"silver_clickstream_events", "silver_sessions",
+                                       "silver_products_history"} <= models  # fmt: skip

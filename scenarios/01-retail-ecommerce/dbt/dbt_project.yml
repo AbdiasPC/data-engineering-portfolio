@@ -1,0 +1,18 @@
+name: retail
+version: "1.0.0"
+config-version: 2
+profile: retail
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+
+vars:
+  # Absolute path of the local data lake (the Makefile sets LAKE_PATH)
+  lake_path: "{{ env_var('LAKE_PATH') }}"
+
+models:
+  retail:
+    silver:
+      +schema: silver
+      +materialized: table

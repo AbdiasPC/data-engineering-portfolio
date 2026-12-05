@@ -16,10 +16,16 @@ CLICKSTREAM_SCALE ?= 0.1
 LAKE_URL ?= file://data/lake
 STATE_URL ?= file://data/state
 FLOCI ?=
+
+# Local warehouse built by dbt from the lake (silver layer)
+WAREHOUSE_PATH ?= $(CURDIR)/data/warehouse/retail.duckdb
+DBT_DIR := scenarios/01-retail-ecommerce/dbt
+DBT_ENV = LAKE_PATH=$(CURDIR)/data/lake WAREHOUSE_PATH=$(WAREHOUSE_PATH) \
+	DBT_SEND_ANONYMOUS_USAGE_STATS=false
 FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_ID=test \
 	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1,)
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest floci-up floci-down
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
 
 setup: ## Create .venv with the Python version in .python-version and install dev tools
 	@command -v $(UV) >/dev/null 2>&1 || { \
@@ -55,8 +61,8 @@ data-download: ## Download Olist from Kaggle into data/olist (needs a Kaggle API
 	$(UV) pip install --python $(BIN)/python -q kaggle six
 	$(BIN)/kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
-backfill: ## Reset store, ledger, clickstream and lake; load Olist history, keep last REPLAY_DAYS for replay
-	rm -rf data/ledger data/raw/clickstream data/lake data/state
+backfill: ## Reset store and everything derived from it; load Olist history, keep last REPLAY_DAYS for replay
+	rm -rf data/ledger data/raw/clickstream data/lake data/state data/warehouse
 	$(BIN)/python -m retail.backfill --olist-dir data/olist --database-url $(DATABASE_URL) \
 		--replay-days $(REPLAY_DAYS) --seed $(SEED) --reset
 
@@ -76,6 +82,10 @@ compact: ## Compact raw clickstream files into bronze Parquet (only days that ch
 	$(FLOCI_ENV) $(BIN)/python -m retail.compact --raw file://data/raw/clickstream --lake $(LAKE_URL)
 
 ingest: extract compact ## Extract the store and compact the clickstream into bronze
+
+transform: ## Build and test the silver layer with dbt (data/warehouse/retail.duckdb)
+	mkdir -p $(dir $(WAREHOUSE_PATH))
+	$(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
 floci-up: ## Start the Floci local AWS emulator (S3, DynamoDB and more) on port 4566
 	docker run -d --name floci -p 4566:4566 floci/floci:latest

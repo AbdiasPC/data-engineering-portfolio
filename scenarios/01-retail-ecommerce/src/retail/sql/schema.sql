@@ -44,6 +44,7 @@ CREATE TABLE shop.products (
     category    text,
     category_en text,
     list_price  numeric(12, 2),        -- changes over time in the replay
+    price_updated_at timestamp,        -- simulated time of the last price change (null: original)
     weight_g    integer,
     length_cm   integer,
     height_cm   integer,

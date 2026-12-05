@@ -1,0 +1,135 @@
+version: 2
+
+models:
+  - name: silver_customers
+    description: One row per customer_id (generated per order in Olist; the person is customer_unique_id), latest version.
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+      - name: customer_unique_id
+        data_tests: [not_null]
+
+  - name: silver_sellers
+    description: One row per seller, latest version.
+    columns:
+      - name: seller_id
+        data_tests: [unique, not_null]
+
+  - name: silver_products
+    description: One row per product with its current list price.
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+
+  - name: silver_products_history
+    description: Every list-price version seen by extraction; price_updated_at is simulated time (null for the original price).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [product_id, list_price, price_updated_at, category, category_en]
+    columns:
+      - name: product_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('silver_products')
+                field: product_id
+
+  - name: silver_orders
+    description: One row per order at its latest known status.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: customer_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('silver_customers')
+                field: customer_id
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [created, approved, shipped, delivered, canceled, unavailable, invoiced, processing]
+
+  - name: silver_order_items
+    description: One row per order item, latest version.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [order_id, order_item_id]
+    columns:
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('silver_orders')
+                field: order_id
+      - name: product_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('silver_products')
+                field: product_id
+      - name: price
+        data_tests: [not_null]
+
+  - name: silver_payments
+    description: One row per payment of an order, latest version.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [order_id, payment_seq]
+    columns:
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('silver_orders')
+                field: order_id
+
+  - name: silver_reviews
+    description: One row per review of an order; (review_id, order_id) is the key.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [review_id, order_id]
+    columns:
+      - name: score
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5]
+                quote: false
+
+  - name: silver_order_status_history
+    description: Every status change of every order, in simulated time, without extraction duplicates.
+    columns:
+      - name: status_event_id
+        data_tests: [unique, not_null]
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('silver_orders')
+                field: order_id
+
+  - name: silver_clickstream_events
+    description: One row per website event; delivery duplicates removed, late arrivals flagged.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: event_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [page_view, product_view, add_to_cart, checkout_start, purchase]
+      - name: session_id
+        data_tests: [not_null]
+
+  - name: silver_sessions
+    description: One row per website visit, with funnel flags, channel and device.
+    columns:
+      - name: session_id
+        data_tests: [unique, not_null]
