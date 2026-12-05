@@ -18,8 +18,16 @@ statsd:
 triggerer:
   enabled: false # no deferrable tasks in our DAGs
 
-# Login for the local UI. Fine for a laptop; never reuse it anywhere else.
+# The database migration and first-user jobs run as plain Kubernetes jobs, not
+# Helm hooks: `helm --wait` (make airflow-up) waits for the pods, and the pods
+# wait for the migration, which a post-install hook would only start afterwards.
+migrateDatabaseJob:
+  useHelmHooks: false
+  applyCustomEnv: false
 createUserJob:
+  useHelmHooks: false
+  applyCustomEnv: false
+  # Login for the local UI. Fine for a laptop; never reuse it anywhere else.
   defaultUser:
     username: admin
     password: admin

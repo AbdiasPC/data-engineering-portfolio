@@ -130,6 +130,9 @@ airflow-image: ## Build the Airflow image with the pipeline code and load it int
 
 airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with the current code
 	@docker network connect kind retail-db 2>/dev/null || true  # the store, reachable as retail-db
+	@# finished setup jobs can't be changed: remove them so this deploy runs them again
+	@kubectl delete job --namespace $(AIRFLOW_NS) --ignore-not-found \
+		airflow-run-airflow-migrations airflow-create-user >/dev/null 2>&1 || true
 	helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
 	helm upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
 		--namespace $(AIRFLOW_NS) --create-namespace -f platform/airflow/values.yaml \
