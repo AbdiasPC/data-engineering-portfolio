@@ -148,10 +148,12 @@ def prepare(olist: dict[str, pl.DataFrame], plan: BackfillPlan) -> dict[str, pl.
         .filter(pl.col("review_creation_date") <= plan.cutoff),
         "order_status_history": visible_events.join(order_ids, on="order_id", how="semi"),
     }
-    return {
-        name: tables[name].rename(_RENAMES.get(name, {})).select(columns)
-        for name, columns in COLUMNS.items()
-    }
+    return {name: to_store(name, tables[name]) for name in COLUMNS}
+
+
+def to_store(name: str, df: pl.DataFrame) -> pl.DataFrame:
+    """Rename an Olist-shaped frame to store column names, in store column order."""
+    return df.rename(_RENAMES.get(name, {})).select(COLUMNS[name])
 
 
 def apply_schema(conn: psycopg.Connection, reset: bool = False) -> None:
