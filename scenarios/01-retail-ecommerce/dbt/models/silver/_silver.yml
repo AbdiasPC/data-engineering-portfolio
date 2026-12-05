@@ -1,6 +1,12 @@
 version: 2
 
 models:
+  - name: silver_zip_codes
+    description: One map point per zip-code prefix, for distances.
+    columns:
+      - name: zip_prefix
+        data_tests: [unique, not_null]
+
   - name: silver_customers
     description: One row per customer_id (generated per order in Olist; the person is customer_unique_id), latest version.
     columns:

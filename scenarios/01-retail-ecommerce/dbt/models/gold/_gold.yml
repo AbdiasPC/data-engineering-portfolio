@@ -92,6 +92,8 @@ models:
       - name: voucher_amount
         description: The order's voucher payments, spread over its items by item price + freight.
         data_tests: [not_null]
+      - name: distance_km
+        description: Seller to customer, between zip-code centers. Empty when a zip code has no location.
 
   - name: fact_order_fulfillment
     description: One row per order with its milestones, delivery performance and value.
@@ -123,6 +125,18 @@ models:
         data_tests: [not_null]
       - name: previous_order_review_score
         description: Review score of the customer's previous order, for the compensation analysis.
+      - name: days_vs_estimate
+        description: Delivered minus promised date, in days. Negative means early.
+      - name: late_cause
+        description: >
+          For late deliveries only. 'seller' when the seller handed the order to the
+          carrier after its shipping deadline, otherwise 'carrier'.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [seller, carrier]
+      - name: max_distance_km
+        description: Longest seller-to-customer distance among the order's items.
 
   - name: fact_sessions
     columns:

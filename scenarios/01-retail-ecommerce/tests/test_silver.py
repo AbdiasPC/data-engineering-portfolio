@@ -74,6 +74,7 @@ def built(tmp_path_factory):
             "counts": {
                 t: conn.execute(f"SELECT count(*) FROM shop.{t}").fetchone()[0]
                 for t in (
+                    "zip_codes",
                     "customers",
                     "sellers",
                     "products",
@@ -121,7 +122,8 @@ def rows(con, sql):
 
 
 SILVER_FOR = {
-    "customers": "silver_customers", "sellers": "silver_sellers", "products": "silver_products",
+    "zip_codes": "silver_zip_codes", "customers": "silver_customers",
+    "sellers": "silver_sellers", "products": "silver_products",
     "orders": "silver_orders", "order_items": "silver_order_items", "payments": "silver_payments",
     "reviews": "silver_reviews", "order_status_history": "silver_order_status_history",
 }  # fmt: skip
@@ -279,6 +281,17 @@ def test_gold_has_one_fulfillment_row_and_one_session_row_each(built):
     assert orders == store["counts"]["orders"]
     sessions = rows(con, "SELECT count(*) FROM gold.fact_sessions")[0][0]
     assert sessions == rows(con, "SELECT count(*) FROM silver.silver_sessions")[0][0]
+
+
+@pytest.mark.postgres
+def test_distances_use_the_zip_code_locations(built):
+    """São Paulo to Campinas is about 80 km, to Curitiba about 340 km."""
+    con, _, _ = built
+    by_order = dict(rows(con, "SELECT order_id, max_distance_km FROM gold.fact_order_fulfillment"))
+    assert 60 < by_order["o2"] < 100  # são paulo customer, campinas seller
+    assert 300 < by_order["o1"] < 380  # two sellers: the farthest is curitiba
+    located = rows(con, "SELECT count(*) FROM silver.silver_zip_codes")[0][0]
+    assert located == 5  # the point outside Brazil is dropped; recife has none
 
 
 def as_naive(value: str | datetime) -> datetime:

@@ -26,7 +26,7 @@ TODAY = date(2026, 12, 5)
 def test_packaged_config_covers_every_store_table():
     config = load_config()
     assert set(config) == {
-        "customers", "sellers", "products", "orders", "order_items",
+        "zip_codes", "customers", "sellers", "products", "orders", "order_items",
         "payments", "reviews", "order_status_history",
     }  # fmt: skip
     assert config["order_items"].primary_key == ["order_id", "order_item_id"]

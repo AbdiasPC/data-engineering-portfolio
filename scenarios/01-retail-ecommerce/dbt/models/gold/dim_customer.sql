@@ -31,6 +31,8 @@ select
     l.city,
     l.state,
     coalesce(r.region, 'Unknown') as region,
+    z.lat,
+    z.lng,
     cast(s.first_order_at as date) as first_order_date,
     cast(s.last_order_at as date) as last_order_date,
     s.orders,
@@ -38,3 +40,4 @@ select
 from summary as s
 join latest as l using (customer_unique_id)
 left join {{ ref('state_region') }} as r on r.state = l.state
+left join {{ ref('silver_zip_codes') }} as z on z.zip_prefix = l.zip_prefix

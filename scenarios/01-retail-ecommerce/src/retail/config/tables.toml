@@ -14,6 +14,9 @@ lag_seconds = 30
 overlap_seconds = 600
 chunk_rows = 50000
 
+[tables.zip_codes]
+primary_key = ["zip_prefix"]
+
 [tables.customers]
 primary_key = ["customer_id"]
 
