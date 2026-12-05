@@ -102,12 +102,14 @@ CREATE TABLE shop.reviews (
     PRIMARY KEY (review_id, order_id)
 );
 
--- Append-only log of status changes, in simulated time.
+-- Append-only log of status changes. changed_at is simulated time;
+-- updated_at is when the row was written, used for extraction like elsewhere.
 CREATE TABLE shop.order_status_history (
     id         bigserial PRIMARY KEY,
     order_id   text NOT NULL REFERENCES shop.orders,
     status     text NOT NULL,
-    changed_at timestamp NOT NULL
+    changed_at timestamp NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- Where the simulation stands: one row, read and updated by the replay.
@@ -139,3 +141,4 @@ $$;
 
 CREATE INDEX order_status_history_changed_at_idx ON shop.order_status_history (changed_at);
 CREATE INDEX order_status_history_order_id_idx ON shop.order_status_history (order_id);
+CREATE INDEX order_status_history_updated_at_idx ON shop.order_status_history (updated_at);

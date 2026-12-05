@@ -1,0 +1,39 @@
+# Store tables extracted into the bronze layer.
+#
+# Adding a table is a config change: give its primary key; the watermark
+# column defaults to updated_at (the real time the database last changed
+# the row), which every store table has.
+
+[defaults]
+watermark_column = "updated_at"
+# Upper bound: only read rows older than this, so transactions still
+# committing have time to finish. Replay days commit in well under a second.
+lag_seconds = 30
+# Lower bound: reread this much before the last watermark, so a slow commit
+# stamped earlier than the watermark is still picked up. Silver deduplicates.
+overlap_seconds = 600
+chunk_rows = 50000
+
+[tables.customers]
+primary_key = ["customer_id"]
+
+[tables.sellers]
+primary_key = ["seller_id"]
+
+[tables.products]
+primary_key = ["product_id"]
+
+[tables.orders]
+primary_key = ["order_id"]
+
+[tables.order_items]
+primary_key = ["order_id", "order_item_id"]
+
+[tables.payments]
+primary_key = ["order_id", "payment_seq"]
+
+[tables.reviews]
+primary_key = ["review_id", "order_id"]
+
+[tables.order_status_history]
+primary_key = ["id"]
