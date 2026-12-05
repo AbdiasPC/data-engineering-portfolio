@@ -7,6 +7,7 @@ DATABASE_URL ?= postgresql://postgres:postgres@localhost:5432/postgres
 REPLAY_DAYS ?= 90
 SEED ?= 2026
 DAYS ?= 1
+CLICKSTREAM_SCALE ?= 0.1  # share of browsing sessions; purchases are never sampled
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay
 
@@ -44,14 +45,15 @@ data-download: ## Download Olist from Kaggle into data/olist (needs a Kaggle API
 	$(UV) pip install --python $(BIN)/python -q kaggle six
 	$(BIN)/kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
-backfill: ## Reset the store and ledger, load Olist history, keep the last REPLAY_DAYS for replay
-	rm -rf data/ledger
+backfill: ## Reset store, ledger and clickstream; load Olist history, keep last REPLAY_DAYS for replay
+	rm -rf data/ledger data/raw/clickstream
 	$(BIN)/python -m retail.backfill --olist-dir data/olist --database-url $(DATABASE_URL) \
 		--replay-days $(REPLAY_DAYS) --seed $(SEED) --reset
 
 clean: ## Remove the virtual environment and caches
 	rm -rf $(VENV) .pytest_cache .ruff_cache
 
-replay: ## Replay the next DAYS simulated days into the store (e.g. make replay DAYS=30)
+replay: ## Replay the next DAYS simulated days: store changes and clickstream (make replay DAYS=30)
 	$(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
-		--database-url $(DATABASE_URL) --days $(DAYS)
+		--database-url $(DATABASE_URL) --days $(DAYS) \
+		--clickstream-dir data/raw/clickstream --clickstream-scale $(CLICKSTREAM_SCALE)

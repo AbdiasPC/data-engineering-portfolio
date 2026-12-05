@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** in progress: backfill and daily replay done; clickstream next
+**Status:** in progress: data sources done (store backfill, daily replay, clickstream); ingestion next
 
 ## Business problem
 
@@ -27,7 +27,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Store schema (`sql/schema.sql`) | Postgres tables with soft deletes, `updated_at` triggers for incremental extraction, status history, simulation state | Done |
 | Backfill (`backfill.py`) | Loads everything before the last 90 days, exactly as the store looked then | Done |
 | Daily replay (`replay.py`) | New orders, status changes, reviews and price changes, day by day, recorded in the truth ledger | Done |
-| Clickstream | Web sessions around the real orders, so the funnel reconciles with sales | Next |
+| Clickstream (`clickstream.py`) | Web sessions around the real orders, so the funnel reconciles with sales | Done |
+| Ingestion | Incremental extraction from the store and clickstream into the data lake | Next |
 
 ## Run it locally
 
@@ -38,7 +39,7 @@ make setup           # Python environment (pinned Python, via uv)
 make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
 make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
-make replay DAYS=30  # replay the next 30 simulated days (run again to continue)
+make replay DAYS=30  # replay the next 30 simulated days, store and clickstream (run again to continue)
 make test-db         # all tests, including the Postgres ones
 ```
 
@@ -68,6 +69,16 @@ Each simulated day, in one database transaction:
 If anything fails, the whole day rolls back and can simply be run again. A day can't be applied twice, and the replay stops by itself at the end of the window. Replaying in steps (`DAYS=10` three times) gives exactly the same store as one run of 30 days.
 
 Orders placed near the end of the window keep their in-progress status: the events that would finish them fall after the last simulated day.
+
+### The clickstream
+
+Olist has no web events, so they're generated around the orders replayed each day, written to `data/raw/clickstream/dt=YYYY-MM-DD/hour=HH/` as gzipped JSON Lines (the layout the data lake will use).
+
+- **Every order has a converting session:** landing page, a view and add-to-cart for each product bought, checkout, then a `purchase` event with the real `order_id` at the real purchase time.
+- **Browsing sessions** are sized so about 2.5% of sessions convert. Views favour products that really sell; about 10% add to cart, and a quarter of those start checkout and abandon it.
+- **Channels:** Google ads, organic search, direct, Facebook, email and Instagram. Email (2×) and direct (1.5×) convert better than average; paid and organic social worse (0.6×). **Devices:** 60% mobile, 35% desktop, 5% tablet.
+- **Realistic problems:** about 1% of events duplicated (same `event_id`), 1% arriving one or two days late (in `hour=00` of the arrival day, file `late-from-<day>`), and 15% of sessions from a newer app sending `schema_version` 2 with an extra `app_version` field. Every duplicate and delay is recorded in the truth ledger.
+- **Sampling:** `CLICKSTREAM_SCALE` (default 0.1 locally) keeps a share of *browsing* sessions only. Purchases are never sampled, so they always match orders. At full scale, a day is about 8,000 sessions and 30,000 events.
 
 ### Two kinds of time
 
