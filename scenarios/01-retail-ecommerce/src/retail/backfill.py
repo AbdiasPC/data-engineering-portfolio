@@ -1,8 +1,8 @@
 """The historical starting point: load Olist into the store database.
 
-The last ``replay_days`` days of (shifted) Olist are kept for the daily replay;
-everything before is loaded at once, exactly as the store looked at the end
-of the day before the replay starts:
+The last ``replay_days`` days of (shifted) Olist, up to its last busy day, are
+kept for the daily replay; everything before is loaded at once, exactly as the
+store looked at the end of the day before the replay starts:
 
 * orders placed before the cutoff, with the status they had then;
 * their items, payments and status history;
@@ -95,13 +95,31 @@ class BackfillPlan:
         return SimClock(start=self.replay_start - timedelta(days=1), end=self.last_day)
 
 
+BUSY_DAY_SHARE = 0.1
+"""A day counts as busy when it has at least this share of the median daily orders."""
+
+
+def last_busy_day(orders: pl.DataFrame, min_share: float = BUSY_DAY_SHARE) -> date:
+    """Return the last day with a normal number of orders.
+
+    Olist trails off after August 2018 (16 orders in September, 4 in October).
+    Ending the replay at the very last order would leave weeks of nearly empty
+    days, so the window ends at the last busy day instead; later stragglers are
+    never replayed.
+    """
+    daily = orders.group_by(pl.col("order_purchase_timestamp").dt.date().alias("day")).len()
+    threshold = max(1.0, min_share * daily["len"].median())
+    return daily.filter(pl.col("len") >= threshold)["day"].max()
+
+
 def make_plan(orders: pl.DataFrame, today: date, replay_days: int) -> BackfillPlan:
-    """Shift Olist to end by ``today`` and keep its last ``replay_days`` days for replay."""
+    """Shift Olist so its last busy day falls this week; keep the last ``replay_days`` days
+    up to it for the replay."""
     if replay_days < 1:
         raise ValueError("replay_days must be at least 1")
-    last_purchase = orders["order_purchase_timestamp"].max()
-    offset = week_aligned_offset(last_purchase, today)
-    last_day = (last_purchase + offset).date()
+    busy_end = last_busy_day(orders)
+    offset = week_aligned_offset(datetime.combine(busy_end, time.min), today)
+    last_day = busy_end + offset
     return BackfillPlan(offset, last_day - timedelta(days=replay_days - 1), last_day)
 
 
