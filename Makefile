@@ -83,7 +83,7 @@ compact: ## Compact raw clickstream files into bronze Parquet (only days that ch
 
 ingest: extract compact ## Extract the store and compact the clickstream into bronze
 
-transform: ## Build and test the silver layer with dbt (data/warehouse/retail.duckdb)
+transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
 	$(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 

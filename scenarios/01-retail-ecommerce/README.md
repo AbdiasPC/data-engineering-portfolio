@@ -31,7 +31,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Store extraction (`extract.py`) | Incremental extraction of every store table into bronze Parquet, with watermarks, locks and manifests | Done |
 | Clickstream compaction (`compact.py`) | Raw JSON events into one typed Parquet file per arrival day, with quarantine for bad lines | Done |
 | Silver layer (`dbt/models/silver`) | dbt on DuckDB: latest version of every store row, deduplicated events, sessions | Done |
-| Gold layer | Star schema: facts, dimensions, SCD2 products, delivery snapshot | Next |
+| Gold layer (`dbt/models/gold`) | Star schema: facts, dimensions, SCD2 products, delivery snapshot, daily aggregates for BI | Done |
+| Orchestration | Airflow on a local kind cluster runs the daily pipeline | Next |
 
 ## Run it locally
 
@@ -44,7 +45,7 @@ make db-up           # local Postgres 16 container
 make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
 make replay DAYS=30  # replay the next 30 simulated days, store and clickstream (run again to continue)
 make ingest          # extract store changes and compact the clickstream into data/lake/bronze
-make transform       # build and test the silver layer with dbt (data/warehouse/retail.duckdb)
+make transform       # build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 make test-db         # all tests, including the Postgres ones
 ```
 
@@ -106,6 +107,8 @@ Bronze is append-only, so a row can appear more than once (overlap, reruns). The
 
 Because of the lag, rows written in the last 30 seconds wait for the next run: running `make extract` straight after `make backfill` or `make replay` may report 0 rows for some tables. Nothing is lost; the next run picks them up.
 
+The opposite can happen too: an extraction right after a replay may reread every row the replay touched in its last 10 minutes, because of the overlap. That's expected: silver keeps one version per key.
+
 **Local or AWS, nothing to create by hand.** By default the lake and state are local folders. To use the Floci AWS emulator instead:
 
 ```bash
@@ -148,6 +151,36 @@ data/lake/bronze/clickstream/dt=YYYY-MM-DD/_manifest.json
 - **Sampling:** at `CLICKSTREAM_SCALE` below 1, silver sessions include all purchases but only a sample of browsing, so conversion rates look higher than reality.
 
 To browse the warehouse in DBeaver, open `data/warehouse/retail.duckdb` with a DuckDB connection. DuckDB allows one writer at a time, so **disconnect in DBeaver before `make transform`**, or connect read-only.
+
+### Gold layer (star schema)
+
+The same `make transform` builds the gold schema: the tables a dashboard reads.
+
+| Model | Grain | What it holds |
+|---|---|---|
+| `fact_order_items` | One row per item sold | Price, freight, GMV, net revenue, the list price in effect at purchase |
+| `fact_order_fulfillment` | One row per order | Milestones, days to approve, ship and deliver, late flag, review score, payment type, marketing channel |
+| `fact_sessions` | One row per visit | Channel, device, duration, funnel flags |
+| `dim_product` | One row per product **and price version** (SCD2) | `valid_from`, `valid_to`, `is_current`, category in English |
+| `dim_customer` | One row per person (`customer_unique_id`) | Latest address, region, first order, repeat buyer flag |
+| `dim_seller`, `dim_channel`, `dim_date` | One row per seller, channel, day | Region; channel group and paid flag; calendar attributes |
+| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight |
+| `agg_funnel_daily` | Day × channel × device | Sessions at each funnel step |
+
+**Two revenue numbers, on purpose:**
+
+- **GMV (gross merchandise value)** = item price of every order placed, before cancellations, without freight. It measures demand: what customers tried to buy.
+- **Net revenue** = item price + freight, only for orders that weren't canceled or unavailable. It measures what the business actually keeps.
+
+The gap between them is cancellations plus freight, and a dashboard that shows only one hides that story.
+
+Other design choices:
+
+- **Point in time:** a sale joins the product version valid when the order was placed (`purchased_at >= valid_from and < valid_to`), so a later price change doesn't rewrite past sales. The test suite rebuilds every price timeline from the truth ledger and checks every sale against it.
+- **Customers are people:** Olist creates a new `customer_id` per order, so the customer dimension uses `customer_unique_id`. Otherwise every buyer would look new and the repeat rate would be zero.
+- **Aggregates store only additive measures.** Ratios (average order value, conversion rate, late-delivery rate) are computed in the dashboard from sums, never averaged twice.
+- **Reference data as dbt seeds:** Brazilian states to regions, and UTM source and medium to channel groups (`dbt/seeds`, schema `reference`).
+- **Tests:** keys and relationships between facts and dimensions, GMV reconciled to the cent with silver, no overlapping product versions and exactly one current one, aggregates that add up to the facts, and a warning for orders whose raw milestones are out of order.
 
 ### Why the store database isn't partitioned
 

@@ -6,6 +6,7 @@ profile: retail
 model-paths: ["models"]
 macro-paths: ["macros"]
 test-paths: ["tests"]
+seed-paths: ["seeds"]
 
 vars:
   # Absolute path of the local data lake (the Makefile sets LAKE_PATH)
@@ -16,3 +17,10 @@ models:
     silver:
       +schema: silver
       +materialized: table
+    gold:
+      +schema: gold
+      +materialized: table
+
+seeds:
+  retail:
+    +schema: reference
