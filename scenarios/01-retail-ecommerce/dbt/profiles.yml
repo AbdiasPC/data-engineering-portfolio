@@ -1,0 +1,8 @@
+retail:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      # The local warehouse file (the Makefile sets WAREHOUSE_PATH)
+      path: "{{ env_var('WAREHOUSE_PATH') }}"
+      threads: 4
