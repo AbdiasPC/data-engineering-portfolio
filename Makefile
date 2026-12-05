@@ -7,7 +7,8 @@ DATABASE_URL ?= postgresql://postgres:postgres@localhost:5432/postgres
 REPLAY_DAYS ?= 90
 SEED ?= 2026
 DAYS ?= 1
-CLICKSTREAM_SCALE ?= 0.1  # share of browsing sessions; purchases are never sampled
+# Share of browsing sessions to generate; purchases are never sampled
+CLICKSTREAM_SCALE ?= 0.1
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay
 
