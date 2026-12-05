@@ -4,7 +4,8 @@ Each run, per table:
 
 1. **Lock** the table in the watermark state and read its last watermark.
 2. **Choose the window** using the database's own clock:
-   ``(watermark - overlap, now - lag]``. The lag leaves transactions still
+   ``(watermark - overlap, now - lag]``, with one ``now`` for all tables of
+   a run, so every table is cut at the same moment. The lag leaves transactions still
    committing out of this run; the overlap rereads a little, so a slow commit
    stamped *before* the last watermark is still caught. A first run reads
    everything.
@@ -141,12 +142,18 @@ def extract_table(
     lake: ObjectStore,
     run_id: str | None = None,
     full: bool = False,
+    now: datetime | None = None,
 ) -> RunResult:
-    """Extract one table's changes into bronze and move its watermark."""
+    """Extract one table's changes into bronze and move its watermark.
+
+    ``now`` is the database time the window is cut at; ``extract_all`` passes
+    the same value to every table so they share one cutoff.
+    """
     run_id = run_id or uuid.uuid4().hex
     watermark = state.acquire(cfg.name, run_id)
     try:
-        now = conn.execute("SELECT now()").fetchone()[0]
+        if now is None:
+            now = conn.execute("SELECT now()").fetchone()[0]
         wm_to = now - cfg.lag
         wm_from = EPOCH if full or watermark is None else watermark - cfg.overlap
         prefix = f"bronze/rds/{cfg.name}/ingest_date={now.date().isoformat()}/run_id={run_id}"
@@ -196,7 +203,11 @@ def extract_all(
     unknown = set(names) - set(config)
     if unknown:
         raise ValueError(f"unknown tables: {sorted(unknown)}")
-    return [extract_table(conn, config[name], state, lake, full=full) for name in names]
+    # One cutoff for every table. Each table taking its own "now" a few
+    # seconds apart could put a store transaction inside one table's window
+    # and outside the next one's, e.g. an order's items without the order.
+    now = conn.execute("SELECT now()").fetchone()[0]
+    return [extract_table(conn, config[name], state, lake, full=full, now=now) for name in names]
 
 
 def main(argv: list[str] | None = None) -> None:
