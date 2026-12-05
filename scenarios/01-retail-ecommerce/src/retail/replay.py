@@ -194,8 +194,8 @@ class PostgresSink:
 def _statement(entity: str, rows: list[dict[str, Any]]) -> tuple[str, list[tuple]]:
     if entity == "price_changes":
         return (
-            "UPDATE shop.products SET list_price = %s WHERE product_id = %s",
-            [(r["new_price"], r["product_id"]) for r in rows],
+            "UPDATE shop.products SET list_price = %s, price_updated_at = %s WHERE product_id = %s",
+            [(r["new_price"], r["changed_at"], r["product_id"]) for r in rows],
         )
     columns = COLUMNS[entity]
     placeholders = ", ".join(["%s"] * len(columns))
