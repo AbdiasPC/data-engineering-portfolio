@@ -32,6 +32,29 @@ docs/        source for the portfolio website
 - **Tested against the truth:** pipelines are verified against what the simulator knows really happened, including every injected fault.
 - **Local first, cloud validated:** projects run free on a laptop and in CI; cloud runs are time-boxed and their costs reported.
 
+## How this was built: AI-assisted, human-directed
+
+I built this portfolio with [Claude](https://claude.com) as an AI pair programmer, on purpose: working this way is part of what I want to show as a data and AI engineer. The AI proposed design options and wrote most of the code, tests and documentation. I owned the direction, the decisions and the verification.
+
+**What I decided**
+
+- **The problem and the scope.** I started from a real job description in retail e-commerce, then widened it into five scenarios in different markets, so the portfolio covers different data engineering approaches (batch, files, APIs, streaming, IoT) and not just one ETL.
+- **The constraints.** Local first and free to run, with an AWS emulator instead of a cloud account. No manual AWS setup and no access keys: every resource is created automatically. Terraform for infrastructure.
+- **The simulation.** A 90-day daily replay on top of the real Olist dataset, so the pipelines and dashboards run every day as if the data were live. I chose to keep Olist's real dates instead of building a holiday calendar.
+- **The business definitions.** Report both GMV (demand) and net revenue (what the business keeps), each clearly defined, instead of picking one.
+- **The ownership boundaries.** The store database isn't partitioned, because operational databases belong to the application team, not to data engineering.
+- **The next questions.** Asking where voucher money comes from led to an analysis of the real data (most vouchers look like customer compensation, not campaigns) and to voucher spend in the gold layer. Asking which order metrics were missing added who caused a late delivery (seller or carrier), promise accuracy and distance.
+
+**What I verified**
+
+- I reviewed and merged every pull request myself.
+- I ran each step on my own machine against the full real dataset, and that's where real problems surfaced:
+  - Olist's orders almost stop in September 2018, which would have left the last weeks of the replay empty. The replay now ends at the last busy day.
+  - The silver layer failed its relationship tests on real data: items and payments without their orders. The cause was each table cutting its extraction at a slightly different moment, and the fix was one shared cutoff per run.
+  - Setup failed on my Mac (wrong Python version, a missing Kaggle dependency). Both are now fixed in the repository, so `make setup` works on a clean machine.
+
+Commits made with the AI's help say so in their `Co-Authored-By` line.
+
 ## Getting started
 
 Requires [uv](https://docs.astral.sh/uv/) (on macOS: `brew install uv`) and `make`. You don't need to install Python yourself: `make setup` uses the version pinned in `.python-version` and uv downloads it if it's missing.
