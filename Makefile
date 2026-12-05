@@ -26,6 +26,16 @@ FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_
 	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1,)
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
+.PHONY: test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
+
+# Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
+CLUSTER ?= data-platform
+AIRFLOW_VERSION ?= 3.2.2
+AIRFLOW_CHART_VERSION ?= 1.22.0
+AIRFLOW_NS ?= airflow
+# A new tag on every deploy, so Kubernetes always restarts pods on the new code
+AIRFLOW_IMAGE := retail-airflow:local-$(shell date +%Y%m%d%H%M%S)
+AIRFLOW_VENV := .venv-airflow
 
 setup: ## Create .venv with the Python version in .python-version and install dev tools
 	@command -v $(UV) >/dev/null 2>&1 || { \
@@ -92,3 +102,55 @@ floci-up: ## Start the Floci local AWS emulator (S3, DynamoDB and more) on port 
 
 floci-down: ## Stop and remove the Floci emulator
 	docker rm -f floci
+
+test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned with its constraints)
+	$(UV) venv -q --allow-existing --python 3.12 $(AIRFLOW_VENV)
+	$(UV) pip install -q --python $(AIRFLOW_VENV)/bin/python "apache-airflow==$(AIRFLOW_VERSION)" pytest pyyaml \
+		--constraint https://raw.githubusercontent.com/apache/airflow/constraints-$(AIRFLOW_VERSION)/constraints-3.12.txt
+	$(AIRFLOW_VENV)/bin/pytest -q platform/airflow/tests
+
+platform-check: ## Check that Docker, kind, kubectl and helm are installed and Docker is running
+	@for tool in docker kind kubectl helm; do \
+		command -v $$tool >/dev/null || { echo "Missing $$tool. On macOS: brew install $$tool"; exit 1; }; \
+	done
+	@docker info >/dev/null 2>&1 || { echo "Docker isn't running: start Docker Desktop"; exit 1; }
+	@echo "Docker, kind, kubectl and helm are ready."
+
+cluster-up: platform-check ## Create the local kind cluster, sharing data/ with it
+	mkdir -p data
+	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) && echo "Cluster $(CLUSTER) already exists." || \
+		sed "s|\$${DATA_DIR}|$(CURDIR)/data|" platform/airflow/kind-cluster.yaml | kind create cluster --config -
+
+cluster-down: ## Delete the kind cluster (your data/ folder is kept)
+	kind delete cluster --name $(CLUSTER)
+
+airflow-image: ## Build the Airflow image with the pipeline code and load it into the cluster
+	docker build -f platform/airflow/Dockerfile --build-arg AIRFLOW_VERSION=$(AIRFLOW_VERSION) -t $(AIRFLOW_IMAGE) .
+	kind load docker-image $(AIRFLOW_IMAGE) --name $(CLUSTER)
+
+airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with the current code
+	@docker network connect kind retail-db 2>/dev/null || true  # the store, reachable as retail-db
+	@# finished setup jobs can't be changed: remove them so this deploy runs them again
+	@kubectl delete job --namespace $(AIRFLOW_NS) --ignore-not-found \
+		airflow-run-airflow-migrations airflow-create-user >/dev/null 2>&1 || true
+	helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
+	helm upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
+		--namespace $(AIRFLOW_NS) --create-namespace -f platform/airflow/values.yaml \
+		--set-string images.airflow.tag=$(lastword $(subst :, ,$(AIRFLOW_IMAGE))) \
+		--wait --timeout 15m
+	@echo "Airflow is up. Run 'make airflow-ui' and open http://localhost:8080 (admin / admin)."
+
+airflow-down: ## Remove Airflow from the cluster (the cluster and data/ are kept)
+	helm uninstall airflow --namespace $(AIRFLOW_NS)
+
+airflow-ui: ## Open the Airflow UI on http://localhost:8080 (keeps running; Ctrl+C to stop)
+	kubectl port-forward svc/airflow-api-server 8080:8080 --namespace $(AIRFLOW_NS)
+
+airflow-trigger: ## Run the retail pipeline for the next simulated day now
+	@pod=$$(kubectl get pod --namespace $(AIRFLOW_NS) -l component=scheduler -o name | head -1); \
+	for i in $$(seq 1 24); do \
+		kubectl exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- \
+			airflow dags unpause retail_daily >/dev/null 2>&1 && break; \
+		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
+	done; \
+	kubectl exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- airflow dags trigger retail_daily

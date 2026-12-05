@@ -32,7 +32,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Clickstream compaction (`compact.py`) | Raw JSON events into one typed Parquet file per arrival day, with quarantine for bad lines | Done |
 | Silver layer (`dbt/models/silver`) | dbt on DuckDB: latest version of every store row, deduplicated events, sessions | Done |
 | Gold layer (`dbt/models/gold`) | Star schema: facts, dimensions, SCD2 products, delivery snapshot, daily aggregates for BI | Done |
-| Orchestration | Airflow on a local kind cluster runs the daily pipeline | Next |
+| Orchestration ([`platform/airflow`](../../platform/airflow/)) | Airflow on a local kind cluster runs the daily pipeline, one simulated day per run | Done |
+| Local AWS (Floci) and Terraform | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform | Next |
 
 ## Run it locally
 

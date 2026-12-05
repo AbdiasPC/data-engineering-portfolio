@@ -1,0 +1,12 @@
+# Local Kubernetes cluster for Airflow (make cluster-up).
+# The repository's data/ folder is shared with the cluster node at /data, so
+# the pipeline running in Airflow reads and writes the same files as the
+# make targets on your machine. DATA_DIR is filled in by the Makefile.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: data-platform
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: ${DATA_DIR}
+        containerPath: /data

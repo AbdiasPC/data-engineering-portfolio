@@ -8,7 +8,7 @@ import pytest
 
 from desim import MemorySink, TruthLedger, simulate_day
 from retail.backfill import make_plan, run
-from retail.replay import RetailReplay, replay_days
+from retail.replay import RetailReplay, main, replay_days
 from retail.timeline import orders_as_of, shift_frames, status_events
 
 TODAY = date(2026, 12, 5)
@@ -160,6 +160,20 @@ def test_replay_applies_every_day_and_stops_at_the_end(store, olist, tmp_path):
     clock = store.execute("SELECT clock FROM shop.sim_state").fetchone()[0]
     assert clock["today"] == clock["end"]
     assert replay_days(store, olist, TruthLedger(tmp_path / "ledger"), days=1) == []
+
+
+@pytest.mark.postgres
+def test_a_finished_replay_can_signal_an_orchestrator(store, olist, database_url, olist_dir,
+                                                      tmp_path):  # fmt: skip
+    """With --finished-exit-code, a replay past the window exits with that code
+    (Airflow maps it to "skipped"); without it, it exits normally."""
+    replay_days(store, olist, TruthLedger(tmp_path / "ledger"), days=REPLAY_DAYS)
+    args = ["--olist-dir", str(olist_dir), "--ledger-dir", str(tmp_path / "ledger"),
+            "--database-url", database_url, "--clickstream-dir", ""]  # fmt: skip
+    main(args)  # nothing left, default: a normal exit
+    with pytest.raises(SystemExit) as finished:
+        main([*args, "--finished-exit-code", "99"])
+    assert finished.value.code == 99
 
 
 @pytest.mark.postgres
