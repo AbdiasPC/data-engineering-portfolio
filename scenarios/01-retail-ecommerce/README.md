@@ -97,7 +97,7 @@ data/lake/bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/_manifest.json
 For each table (configured in `config/tables.toml`):
 
 1. **Lock** the table and read its watermark (`data/state/<table>.json`, or DynamoDB).
-2. **Window:** rows with `updated_at` in *(watermark − 10 min, database now − 30 s]*. The 30 s lag leaves transactions still committing out of this run. The 10 min overlap rereads a little, so a slow transaction stamped before the last watermark is still caught; the tests reproduce that bug without the overlap and show the fix.
+2. **Window:** rows with `updated_at` in *(watermark − 10 min, database now − 30 s]*, with **one "now" for every table of a run**, so all tables are cut at the same moment and a store transaction (an order with its items, payments and status history) is never split across tables. The 30 s lag leaves transactions still committing out of this run. The 10 min overlap rereads a little, so a slow transaction stamped before the last watermark is still caught; the tests reproduce that bug without the overlap and show the fix.
 3. **Read** in pages of 50,000 rows ordered by `updated_at` and primary key, in a read-only transaction with a 60 s timeout.
 4. **Write** Parquet (zstd) with `_run_id`, `_extracted_at`, `_wm_from`, `_wm_to` and `_op` (`D` for soft-deleted rows), then the manifest.
 5. **Commit** the watermark only after the manifest exists. A crash before that leaves files without a manifest, which downstream ignores, and the next run rereads the same window.

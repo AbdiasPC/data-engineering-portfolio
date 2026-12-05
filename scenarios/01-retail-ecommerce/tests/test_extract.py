@@ -243,6 +243,23 @@ def test_replayed_changes_reach_bronze(conn, lake, local_state, olist, tmp_path)
 
 
 @pytest.mark.postgres
+def test_all_tables_of_a_run_share_one_cutoff(conn, lake, local_state):
+    results = extract_all(conn, local_state, lake, config=config())
+    assert len({r.wm_to for r in results}) == 1
+
+
+@pytest.mark.postgres
+def test_a_transaction_is_never_split_across_tables(conn, lake, local_state, olist, tmp_path):
+    """A replay day commits orders and their items together; whatever the
+    cutoff, an extraction run gets both or neither."""
+    extract_all(conn, local_state, lake, config=config(overlap=0))
+    replay_days(conn, olist, TruthLedger(tmp_path / "ledger"), days=30)
+    extract_all(conn, local_state, lake, config=config(overlap=0))
+    orders, items = bronze_keys(lake, "orders"), bronze_keys(lake, "order_items")
+    assert items <= orders
+
+
+@pytest.mark.postgres
 def test_soft_deletes_are_flagged(conn, lake, local_state):
     extract_all(conn, local_state, lake, config=config(overlap=0))
     conn.execute("UPDATE shop.reviews SET deleted_at = now() WHERE review_id = 'r1'")
