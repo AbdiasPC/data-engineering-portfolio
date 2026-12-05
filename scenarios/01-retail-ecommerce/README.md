@@ -159,12 +159,12 @@ The same `make transform` builds the gold schema: the tables a dashboard reads.
 | Model | Grain | What it holds |
 |---|---|---|
 | `fact_order_items` | One row per item sold | Price, freight, GMV, net revenue, the list price in effect at purchase |
-| `fact_order_fulfillment` | One row per order | Milestones, days to approve, ship and deliver, late flag, review score, payment type, marketing channel |
+| `fact_order_fulfillment` | One row per order | Milestones, days to approve, ship and deliver, late flag, review score, payment type, voucher amount, previous order, marketing channel |
 | `fact_sessions` | One row per visit | Channel, device, duration, funnel flags |
 | `dim_product` | One row per product **and price version** (SCD2) | `valid_from`, `valid_to`, `is_current`, category in English |
 | `dim_customer` | One row per person (`customer_unique_id`) | Latest address, region, first order, repeat buyer flag |
 | `dim_seller`, `dim_channel`, `dim_date` | One row per seller, channel, day | Region; channel group and paid flag; calendar attributes |
-| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight |
+| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight, voucher spend |
 | `agg_funnel_daily` | Day × channel × device | Sessions at each funnel step |
 
 **Two revenue numbers, on purpose:**
@@ -174,13 +174,17 @@ The same `make transform` builds the gold schema: the tables a dashboard reads.
 
 The gap between them is cancellations plus freight, and a dashboard that shows only one hides that story.
 
+**Voucher spend** is kept as its own measure, not subtracted from net revenue, because Olist doesn't say who funds its vouchers. `fact_order_fulfillment` has each order's voucher amount, its share of the payment, and the customer's previous order (late? review score?). `fact_order_items` spreads the voucher over the order's items by value, so spend can be cut by category and seller. If vouchers are a platform cost, net revenue after vouchers is `net_revenue - voucher_spend`.
+
+A first look at the real data suggests most Olist vouchers are compensation or store credit, not campaigns: about 3.9% of orders use one; a customer's next order uses one 14.8% of the time after a 1–2 star review against 6.1% after a good one; amounts cluster at R$50 and R$100; and repeat buyers use them more than first-time buyers. Olist has no marketing channel, so voucher spend by channel can only come from the simulated clickstream.
+
 Other design choices:
 
 - **Point in time:** a sale joins the product version valid when the order was placed (`purchased_at >= valid_from and < valid_to`), so a later price change doesn't rewrite past sales. The test suite rebuilds every price timeline from the truth ledger and checks every sale against it.
 - **Customers are people:** Olist creates a new `customer_id` per order, so the customer dimension uses `customer_unique_id`. Otherwise every buyer would look new and the repeat rate would be zero.
 - **Aggregates store only additive measures.** Ratios (average order value, conversion rate, late-delivery rate) are computed in the dashboard from sums, never averaged twice.
 - **Reference data as dbt seeds:** Brazilian states to regions, and UTM source and medium to channel groups (`dbt/seeds`, schema `reference`).
-- **Tests:** keys and relationships between facts and dimensions, GMV reconciled to the cent with silver, no overlapping product versions and exactly one current one, aggregates that add up to the facts, and a warning for orders whose raw milestones are out of order.
+- **Tests:** keys and relationships between facts and dimensions, GMV and voucher spend reconciled with silver, no overlapping product versions and exactly one current one, aggregates that add up to the facts, and a warning for orders whose raw milestones are out of order.
 
 ### Why the store database isn't partitioned
 

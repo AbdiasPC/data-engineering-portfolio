@@ -12,6 +12,8 @@ select
     sum(f.gmv) as gmv,
     sum(f.net_revenue) as net_revenue,
     sum(f.freight_value) as freight,
+    round(sum(f.voucher_amount), 2) as voucher_spend,
+    count(distinct f.order_id) filter (where f.voucher_amount > 0) as voucher_orders,
     count(*) filter (where f.is_canceled) as canceled_items
 from {{ ref('fact_order_items') }} as f
 join {{ ref('dim_date') }} as d using (date_key)

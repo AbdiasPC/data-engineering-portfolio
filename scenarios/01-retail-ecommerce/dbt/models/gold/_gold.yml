@@ -89,6 +89,9 @@ models:
         data_tests: [not_null]
       - name: net_revenue
         data_tests: [not_null]
+      - name: voucher_amount
+        description: The order's voucher payments, spread over its items by item price + freight.
+        data_tests: [not_null]
 
   - name: fact_order_fulfillment
     description: One row per order with its milestones, delivery performance and value.
@@ -115,6 +118,11 @@ models:
               arguments:
                 to: ref('dim_channel')
                 field: channel_key
+      - name: voucher_amount
+        description: Sum of the order's voucher payments. Not subtracted from net revenue.
+        data_tests: [not_null]
+      - name: previous_order_review_score
+        description: Review score of the customer's previous order, for the compensation analysis.
 
   - name: fact_sessions
     columns:

@@ -91,6 +91,9 @@ def built(tmp_path_factory):
                 "(WHERE o.status NOT IN ('canceled', 'unavailable')) "
                 "FROM shop.order_items i JOIN shop.orders o USING (order_id)"
             ).fetchone(),
+            "vouchers": conn.execute(
+                "SELECT sum(amount) FROM shop.payments WHERE payment_type = 'voucher'"
+            ).fetchone()[0],
             "people": conn.execute(
                 "SELECT count(DISTINCT customer_unique_id) FROM shop.customers"
             ).fetchone()[0],
@@ -222,6 +225,13 @@ def test_gold_revenue_follows_the_definitions(built):
     gmv, net = rows(con, "SELECT sum(gmv), sum(net_revenue) FROM gold.fact_order_items")[0]
     assert (gmv, net) == store["revenue"]
     assert net != gmv  # the two numbers really answer different questions
+
+
+@pytest.mark.postgres
+def test_gold_voucher_spend_matches_the_store(built):
+    con, store, _ = built
+    orders = rows(con, "SELECT sum(voucher_amount) FROM gold.fact_order_fulfillment")[0][0]
+    assert orders == store["vouchers"] and orders > 0
 
 
 @pytest.mark.postgres
