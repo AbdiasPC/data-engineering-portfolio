@@ -6,10 +6,10 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 authors = [{ name = "Abdías Peguero Castro" }]
-dependencies = ["numpy>=2.0", "polars>=1.0", "psycopg[binary]>=3.2"]
+dependencies = ["boto3>=1.34", "numpy>=2.0", "polars>=1.0", "psycopg[binary]>=3.2"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.8"]
+dev = ["moto[dynamodb,s3]>=5.0", "pytest>=8", "ruff>=0.8"]
 
 [build-system]
 requires = ["hatchling"]
