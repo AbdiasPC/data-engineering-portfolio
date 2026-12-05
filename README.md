@@ -34,10 +34,10 @@ docs/        source for the portfolio website
 
 ## Getting started
 
-Requires Python 3.12+ and `make`.
+Requires [uv](https://docs.astral.sh/uv/) (on macOS: `brew install uv`) and `make`. You don't need to install Python yourself: `make setup` uses the version pinned in `.python-version` and uv downloads it if it's missing.
 
 ```bash
-make setup   # create a virtual environment and install dev tools
+make setup   # create .venv with the pinned Python and install dev tools
 make lint    # check code style
 make test    # run the tests
 ```

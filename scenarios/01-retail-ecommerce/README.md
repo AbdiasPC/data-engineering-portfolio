@@ -31,10 +31,10 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 
 ## Run it locally
 
-Requires Docker and a [Kaggle API token](https://www.kaggle.com/docs/api) in `~/.kaggle/kaggle.json`.
+Requires [uv](https://docs.astral.sh/uv/), Docker and a [Kaggle API token](https://www.kaggle.com/docs/api) saved in `~/.kaggle/access_token` (or set as `KAGGLE_API_TOKEN`).
 
 ```bash
-make setup           # Python environment
+make setup           # Python environment (pinned Python, via uv)
 make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
 make backfill        # load history; the last 90 days are kept for the replay

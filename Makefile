@@ -1,4 +1,4 @@
-PYTHON ?= python3
+UV ?= uv
 VENV := .venv
 BIN := $(VENV)/bin
 
@@ -9,9 +9,14 @@ SEED ?= 2026
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill
 
-setup: ## Create a virtual environment and install dev tools
-	$(PYTHON) -m venv $(VENV)
-	$(BIN)/pip install -e ".[dev]"
+setup: ## Create .venv with the Python version in .python-version and install dev tools
+	@command -v $(UV) >/dev/null 2>&1 || { \
+		echo "uv is not installed. On macOS: brew install uv"; \
+		echo "Other systems: https://docs.astral.sh/uv/getting-started/installation/"; \
+		exit 1; }
+	rm -rf $(VENV)
+	$(UV) venv $(VENV)
+	$(UV) pip install --python $(BIN)/python -e ".[dev]"
 
 lint: ## Check code style
 	$(BIN)/ruff check .
@@ -34,7 +39,7 @@ db-down: ## Stop and remove the local Postgres container
 	docker rm -f retail-db
 
 data-download: ## Download Olist from Kaggle into data/olist (needs a Kaggle API token)
-	$(BIN)/pip install -q kaggle
+	$(UV) pip install --python $(BIN)/python -q kaggle
 	$(BIN)/kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
 backfill: ## Load Olist history into the store, keeping the last REPLAY_DAYS for replay
