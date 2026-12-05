@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** in progress: data sources and store extraction done; clickstream compaction next
+**Status:** in progress: data sources and bronze layer done; silver layer next
 
 ## Business problem
 
@@ -29,7 +29,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Daily replay (`replay.py`) | New orders, status changes, reviews and price changes, day by day, recorded in the truth ledger | Done |
 | Clickstream (`clickstream.py`) | Web sessions around the real orders, so the funnel reconciles with sales | Done |
 | Store extraction (`extract.py`) | Incremental extraction of every store table into bronze Parquet, with watermarks, locks and manifests | Done |
-| Clickstream compaction | Raw JSON events into bronze Parquet | Next |
+| Clickstream compaction (`compact.py`) | Raw JSON events into one typed Parquet file per arrival day, with quarantine for bad lines | Done |
+| Silver layer | dbt models that clean, deduplicate and merge bronze | Next |
 
 ## Run it locally
 
@@ -41,7 +42,7 @@ make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
 make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
 make replay DAYS=30  # replay the next 30 simulated days, store and clickstream (run again to continue)
-make extract         # extract store changes since the last run into data/lake/bronze
+make ingest          # extract store changes and compact the clickstream into data/lake/bronze
 make test-db         # all tests, including the Postgres ones
 ```
 
@@ -111,6 +112,25 @@ make extract FLOCI=1 LAKE_URL=s3://retail-lake STATE_URL=dynamodb://etl_control
 ```
 
 The bucket and the state table are created automatically on first use. On real AWS they'll come from Terraform, with short-lived credentials and no access keys.
+
+### Clickstream compaction
+
+`make compact` (also part of `make ingest`) turns each day's raw JSON files into one typed Parquet file:
+
+```
+data/lake/bronze/clickstream/dt=YYYY-MM-DD/part-<fingerprint>.parquet
+data/lake/bronze/clickstream/dt=YYYY-MM-DD/_manifest.json
+```
+
+- **Arrival days are kept:** late events stay in the day they arrived, with their original `event_ts`.
+- **Duplicates are kept:** bronze records what was delivered; silver deduplicates on `event_id`.
+- **Schema versions are unified:** version 1 events get an empty `app_version`.
+- **Bad lines are quarantined:** invalid JSON or missing required fields go to `bronze/clickstream_rejects/`, counted in the manifest, never dropped silently.
+- **Only changed days are rewritten:** each day's input files are fingerprinted. When late files arrive for a day, it's rewritten, its manifest replaced and the old Parquet file deleted. A rerun with nothing new changes nothing.
+
+### Why the store database isn't partitioned
+
+The store belongs to the shop's application team; the data team only reads from it, with small incremental windows on an indexed `updated_at`. At this size (about 100,000 orders) partitioning Postgres would add complexity without any speed gain. Partitioning happens in the lake instead (bronze by ingestion or arrival day). At real scale, partitioning the largest source tables (such as the status history) by month would be the application team's decision.
 
 ### Two kinds of time
 

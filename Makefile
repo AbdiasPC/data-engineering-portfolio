@@ -19,7 +19,7 @@ FLOCI ?=
 FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_ID=test \
 	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1,)
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract floci-up floci-down
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest floci-up floci-down
 
 setup: ## Create .venv with the Python version in .python-version and install dev tools
 	@command -v $(UV) >/dev/null 2>&1 || { \
@@ -71,6 +71,11 @@ replay: ## Replay the next DAYS simulated days: store changes and clickstream (m
 extract: ## Extract store changes since the last run into the bronze layer of the lake
 	$(FLOCI_ENV) $(BIN)/python -m retail.extract --database-url $(DATABASE_URL) \
 		--lake $(LAKE_URL) --state $(STATE_URL)
+
+compact: ## Compact raw clickstream files into bronze Parquet (only days that changed)
+	$(FLOCI_ENV) $(BIN)/python -m retail.compact --raw file://data/raw/clickstream --lake $(LAKE_URL)
+
+ingest: extract compact ## Extract the store and compact the clickstream into bronze
 
 floci-up: ## Start the Floci local AWS emulator (S3, DynamoDB and more) on port 4566
 	docker run -d --name floci -p 4566:4566 floci/floci:latest
