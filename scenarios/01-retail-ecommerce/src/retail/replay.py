@@ -16,6 +16,9 @@ fully applied or not at all, and the same day is never applied twice.
 Run it from the command line::
 
     python -m retail.replay --database-url postgresql://... --days 30
+
+Web events for the same days are written to ``data/raw/clickstream`` (see
+``retail.clickstream``).
 """
 
 import argparse
@@ -33,6 +36,8 @@ import psycopg
 
 from desim import DayResult, SimClock, TruthLedger, simulate_day
 from retail.backfill import COLUMNS, to_store
+from retail.clickstream import FAULTS as CLICKSTREAM_FAULTS
+from retail.clickstream import Clickstream, FileSink
 from retail.olist import load_olist
 from retail.timeline import orders_as_of, shift_frames, status_events
 
@@ -214,12 +219,32 @@ def db_prices(conn: psycopg.Connection) -> PriceLookup:
     return lookup
 
 
+@dataclass(frozen=True)
+class ReplayDay:
+    """What one replayed day produced: store changes, and clickstream if enabled."""
+
+    store: DayResult
+    clickstream: DayResult | None = None
+
+    @property
+    def day(self) -> date:
+        return self.store.day
+
+
 def replay_days(
-    conn: psycopg.Connection, olist: dict[str, pl.DataFrame], ledger: TruthLedger, days: int
-) -> list[DayResult]:
+    conn: psycopg.Connection,
+    olist: dict[str, pl.DataFrame],
+    ledger: TruthLedger,
+    days: int,
+    clickstream_dir: Path | None = None,
+    clickstream_scale: float = 1.0,
+) -> list[ReplayDay]:
     """Replay up to ``days`` simulated days; stop early when the replay window ends.
 
-    ``conn`` must be in autocommit mode, so each day commits on its own.
+    ``conn`` must be in autocommit mode, so each day commits on its own. With
+    ``clickstream_dir``, each day's web events are written there first: they're
+    deterministic, so if the store transaction then fails, rerunning the day
+    rewrites the same files.
     """
     if not conn.autocommit:
         raise ValueError("use an autocommit connection so each day commits on its own")
@@ -227,6 +252,11 @@ def replay_days(
         "SELECT base_seed, offset_days, clock FROM shop.sim_state WHERE id = 1"
     ).fetchone()
     scenario = RetailReplay.from_olist(olist, offset_days, db_prices(conn))
+    clicks = (
+        Clickstream.from_olist(olist, offset_days, clickstream_scale)
+        if clickstream_dir is not None
+        else None
+    )
     clock = SimClock.from_dict(clock_data)
 
     results = []
@@ -234,6 +264,12 @@ def replay_days(
         if clock.finished:
             break
         day = clock.today + timedelta(days=1)
+        click_result = None
+        if clicks is not None:
+            click_result = simulate_day(
+                clicks, day, base_seed=seed, ledger=ledger,
+                sink=FileSink(clickstream_dir), faults=CLICKSTREAM_FAULTS,
+            )  # fmt: skip
         with conn.transaction():
             locked = conn.execute(
                 "SELECT clock FROM shop.sim_state WHERE id = 1 FOR UPDATE"
@@ -241,13 +277,14 @@ def replay_days(
             if SimClock.from_dict(locked).today != clock.today:
                 raise RuntimeError("another replay moved the clock; start again")
             sink = PostgresSink(day)
-            results.append(simulate_day(scenario, day, base_seed=seed, ledger=ledger, sink=sink))
+            store_result = simulate_day(scenario, day, base_seed=seed, ledger=ledger, sink=sink)
             sink.flush(conn)
             clock.advance()
             conn.execute(
                 "UPDATE shop.sim_state SET clock = %s WHERE id = 1",
                 (json.dumps(clock.to_dict()),),
             )
+        results.append(ReplayDay(store_result, click_result))
     return results
 
 
@@ -257,21 +294,37 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--ledger-dir", type=Path, default=Path("data/ledger"))
     parser.add_argument("--database-url", required=True)
     parser.add_argument("--days", type=int, default=1)
+    parser.add_argument(
+        "--clickstream-dir", type=Path, default=Path("data/raw/clickstream"),
+        help="where to write web events; pass an empty string to skip the clickstream",
+    )  # fmt: skip
+    parser.add_argument(
+        "--clickstream-scale", type=float, default=0.1,
+        help="share of browsing sessions to generate (purchases are never sampled)",
+    )  # fmt: skip
     args = parser.parse_args(argv)
+    click_dir = args.clickstream_dir if str(args.clickstream_dir) not in ("", ".") else None
 
     olist = load_olist(args.olist_dir)
     with psycopg.connect(args.database_url, autocommit=True) as conn:
-        results = replay_days(conn, olist, TruthLedger(args.ledger_dir), args.days)
+        results = replay_days(
+            conn, olist, TruthLedger(args.ledger_dir), args.days,
+            clickstream_dir=click_dir, clickstream_scale=args.clickstream_scale,
+        )  # fmt: skip
 
     if not results:
         print("The replay window is finished; nothing left to replay.")
     for r in results:
-        counts = r.truth_counts
-        print(
+        counts = r.store.truth_counts
+        line = (
             f"{r.day}: {counts['orders']:>4} orders new or changed, "
             f"{counts['order_items']:>4} items, {counts['reviews']:>3} reviews, "
             f"{counts['price_changes']} price changes"
         )
+        if r.clickstream is not None:
+            clicks = r.clickstream.truth_counts
+            line += f", {clicks['sessions']:>5} sessions, {clicks['events']:>6} events"
+        print(line)
 
 
 if __name__ == "__main__":
