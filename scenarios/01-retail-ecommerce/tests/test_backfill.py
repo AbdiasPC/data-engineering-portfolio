@@ -4,7 +4,7 @@ import polars as pl
 import psycopg
 import pytest
 
-from retail.backfill import COLUMNS, apply_schema, load, make_plan, prepare, run
+from retail.backfill import COLUMNS, apply_schema, last_busy_day, load, make_plan, prepare, run
 
 TODAY = date(2026, 12, 5)
 REPLAY_DAYS = 30  # fixture runs 2018-01-01 .. 2018-03-05; cutoff lands in early February
@@ -32,6 +32,25 @@ def test_plan_ends_this_week_and_keeps_replay_window(olist, plan):
     clock = plan.clock()
     assert clock.today == plan.replay_start - timedelta(days=1)
     assert clock.end == plan.last_day
+
+
+def sparse_tail_orders():
+    """Ten busy days (20 orders each), then three stragglers spread over two months."""
+    start = datetime(2018, 8, 20, 12)
+    times = [start + timedelta(days=d, minutes=m) for d in range(10) for m in range(20)]
+    times += [datetime(2018, 9, 15), datetime(2018, 10, 1), datetime(2018, 10, 17)]
+    return pl.DataFrame({"order_purchase_timestamp": times})
+
+
+def test_last_busy_day_ignores_stragglers():
+    assert last_busy_day(sparse_tail_orders()) == date(2018, 8, 29)
+
+
+def test_plan_ends_at_last_busy_day_not_last_order():
+    plan = make_plan(sparse_tail_orders(), TODAY, replay_days=5)
+    assert plan.last_day == date(2018, 8, 29) + plan.offset
+    assert 0 <= (TODAY - plan.last_day).days < 7
+    assert plan.last_day.weekday() == date(2018, 8, 29).weekday()
 
 
 def test_invalid_replay_window_is_rejected(olist):

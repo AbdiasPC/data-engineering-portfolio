@@ -37,7 +37,7 @@ Requires [uv](https://docs.astral.sh/uv/), Docker and a [Kaggle API token](https
 make setup           # Python environment (pinned Python, via uv)
 make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
-make backfill        # load history; the last 90 days are kept for the replay
+make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
 make replay DAYS=30  # replay the next 30 simulated days (run again to continue)
 make test-db         # all tests, including the Postgres ones
 ```
@@ -54,6 +54,7 @@ Olist only records each order's final status and a few milestone timestamps, so 
 - Orders that end canceled, unavailable, invoiced or processing reach that status one day after their last known milestone (an assumption; Olist has no timestamp for it).
 - Milestones recorded out of order in the source are moved forward, so a status never goes back in time.
 - A product's starting list price is the median price it sold for.
+- The replay window ends at Olist's **last busy day**, not its last order. Olist has over 6,000 orders a month through August 2018, then only 16 in September and 4 in October. A day counts as busy with at least 10% of the median daily orders; the stragglers after the last busy day are never replayed.
 
 ### How the replay works
 

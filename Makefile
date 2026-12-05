@@ -44,7 +44,8 @@ data-download: ## Download Olist from Kaggle into data/olist (needs a Kaggle API
 	$(UV) pip install --python $(BIN)/python -q kaggle six
 	$(BIN)/kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
-backfill: ## Load Olist history into the store, keeping the last REPLAY_DAYS for replay
+backfill: ## Reset the store and ledger, load Olist history, keep the last REPLAY_DAYS for replay
+	rm -rf data/ledger
 	$(BIN)/python -m retail.backfill --olist-dir data/olist --database-url $(DATABASE_URL) \
 		--replay-days $(REPLAY_DAYS) --seed $(SEED) --reset
 
