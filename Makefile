@@ -34,7 +34,7 @@ AIRFLOW_VERSION ?= 3.2.2
 AIRFLOW_CHART_VERSION ?= 1.22.0
 AIRFLOW_NS ?= airflow
 # A new tag on every deploy, so Kubernetes always restarts pods on the new code
-AIRFLOW_IMAGE := retail-airflow:$(shell date +%Y%m%d%H%M%S)
+AIRFLOW_IMAGE := retail-airflow:local-$(shell date +%Y%m%d%H%M%S)
 AIRFLOW_VENV := .venv-airflow
 
 setup: ## Create .venv with the Python version in .python-version and install dev tools
@@ -133,7 +133,7 @@ airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with th
 	helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
 	helm upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
 		--namespace $(AIRFLOW_NS) --create-namespace -f platform/airflow/values.yaml \
-		--set images.airflow.tag=$(lastword $(subst :, ,$(AIRFLOW_IMAGE))) \
+		--set-string images.airflow.tag=$(lastword $(subst :, ,$(AIRFLOW_IMAGE))) \
 		--wait --timeout 15m
 	@echo "Airflow is up. Run 'make airflow-ui' and open http://localhost:8080 (admin / admin)."
 
