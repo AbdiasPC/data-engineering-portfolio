@@ -1,0 +1,319 @@
+import io
+import json
+import threading
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+
+import boto3
+import polars as pl
+import psycopg
+import pytest
+from moto import mock_aws
+
+from desim import TruthLedger
+from retail.backfill import run
+from retail.extract import TableConfig, extract_all, extract_table, load_config
+from retail.lake import LocalStore, S3Store, open_store
+from retail.replay import replay_days
+from retail.state import DynamoState, LocalState, LockedError, OwnershipError, open_state
+
+TODAY = date(2026, 12, 5)
+
+
+# --- Config -----------------------------------------------------------------------
+
+
+def test_packaged_config_covers_every_store_table():
+    config = load_config()
+    assert set(config) == {
+        "customers", "sellers", "products", "orders", "order_items",
+        "payments", "reviews", "order_status_history",
+    }  # fmt: skip
+    assert config["order_items"].primary_key == ["order_id", "order_item_id"]
+    assert all(c.watermark_column == "updated_at" for c in config.values())
+
+
+def test_table_settings_override_defaults():
+    config = load_config(
+        "[defaults]\nlag_seconds = 30\n[tables.t]\nprimary_key = ['id']\nlag_seconds = 5\n"
+    )
+    assert config["t"].lag == timedelta(seconds=5)
+
+
+# --- Lake stores ------------------------------------------------------------------
+
+
+@pytest.fixture
+def aws(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    with mock_aws():
+        yield
+
+
+@pytest.fixture(params=["local", "s3"])
+def store(request, tmp_path, aws):
+    if request.param == "local":
+        return LocalStore(tmp_path / "lake")
+    return open_store("s3://lake/bronze")  # bucket is created automatically
+
+
+def test_store_round_trip_and_listing(store):
+    store.put("a/b/one.txt", b"1")
+    store.put("a/two.txt", b"2")
+    store.put("c/three.txt", b"3")
+    assert store.get("a/b/one.txt") == b"1"
+    assert store.exists("a/two.txt") and not store.exists("a/missing.txt")
+    assert store.list("a/") == ["a/b/one.txt", "a/two.txt"]
+    assert store.list() == ["a/b/one.txt", "a/two.txt", "c/three.txt"]
+
+
+def test_local_store_rejects_keys_outside_its_root(tmp_path):
+    with pytest.raises(ValueError):
+        LocalStore(tmp_path).put("../escape.txt", b"x")
+
+
+def test_s3_bucket_creation_is_idempotent(aws):
+    open_store("s3://lake")
+    open_store("s3://lake")
+    assert [b["Name"] for b in boto3.client("s3").list_buckets()["Buckets"]] == ["lake"]
+
+
+def test_unknown_urls_are_rejected():
+    with pytest.raises(ValueError):
+        open_store("ftp://nope")
+    with pytest.raises(ValueError):
+        open_state("redis://nope")
+
+
+# --- Watermark state --------------------------------------------------------------
+
+
+@pytest.fixture(params=["local", "dynamodb"])
+def state(request, tmp_path, aws):
+    if request.param == "local":
+        return LocalState(tmp_path / "state")
+    return open_state("dynamodb://etl_control")  # table is created automatically
+
+
+WM = datetime(2026, 9, 3, 12, tzinfo=UTC)
+
+
+def test_first_acquire_has_no_watermark_then_commit_sets_it(state):
+    assert state.acquire("orders", "run-1") is None
+    state.commit("orders", "run-1", WM, rows=10)
+    assert state.acquire("orders", "run-2") == WM
+
+
+def test_second_run_is_locked_out(state):
+    state.acquire("orders", "run-1")
+    with pytest.raises(LockedError):
+        state.acquire("orders", "run-2")
+
+
+def test_locks_are_per_table(state):
+    state.acquire("orders", "run-1")
+    state.acquire("payments", "run-2")
+
+
+def test_release_frees_the_lock_without_moving_the_watermark(state):
+    state.acquire("orders", "run-1")
+    state.commit("orders", "run-1", WM, rows=1)
+    state.acquire("orders", "run-2")
+    state.release("orders", "run-2")
+    assert state.acquire("orders", "run-3") == WM
+
+
+def test_commit_requires_owning_the_lock(state):
+    state.acquire("orders", "run-1")
+    with pytest.raises(OwnershipError):
+        state.commit("orders", "intruder", WM, rows=1)
+
+
+def test_expired_lock_can_be_taken_over(tmp_path, aws):
+    for state in (
+        LocalState(tmp_path / "s", lock_ttl=timedelta(seconds=-1)),
+        DynamoState("expiring", client=boto3.client("dynamodb"), lock_ttl=timedelta(seconds=-1)),
+    ):
+        if isinstance(state, DynamoState):
+            state.create_table()
+        state.acquire("orders", "crashed-run")
+        state.acquire("orders", "next-run")  # no LockedError: the lock had expired
+        with pytest.raises(OwnershipError):
+            state.commit("orders", "crashed-run", WM, rows=1)
+
+
+def test_concurrent_runs_get_exactly_one_lock(tmp_path):
+    state = LocalState(tmp_path / "state")
+    outcomes = []
+
+    def attempt(run_id):
+        try:
+            state.acquire("orders", run_id)
+            outcomes.append("ok")
+        except LockedError:
+            outcomes.append("locked")
+
+    threads = [threading.Thread(target=attempt, args=(f"run-{i}",)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes) == ["locked"] * 7 + ["ok"]
+
+
+# --- Extraction against Postgres --------------------------------------------------
+
+
+@pytest.fixture
+def conn(database_url, olist_dir):
+    run(olist_dir, database_url, TODAY, replay_days=30, seed=2026, reset=True)
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        yield conn
+        conn.execute("DROP SCHEMA IF EXISTS shop CASCADE")
+
+
+@pytest.fixture
+def lake(tmp_path):
+    return LocalStore(tmp_path / "lake")
+
+
+@pytest.fixture
+def local_state(tmp_path):
+    return LocalState(tmp_path / "state")
+
+
+def no_lag(cfg: TableConfig, overlap: int = 600) -> TableConfig:
+    return replace(cfg, lag_seconds=0, overlap_seconds=overlap)
+
+
+def config(**overrides):
+    return {name: no_lag(cfg, **overrides) for name, cfg in load_config().items()}
+
+
+def read_run(lake, prefix) -> tuple[dict, pl.DataFrame | None]:
+    manifest = json.loads(lake.get(f"{prefix}/_manifest.json"))
+    frames = [pl.read_parquet(io.BytesIO(lake.get(f"{prefix}/{f}"))) for f in manifest["files"]]
+    return manifest, (pl.concat(frames) if frames else None)
+
+
+def bronze_keys(lake, table, key="order_id"):
+    keys = set()
+    for path in lake.list(f"bronze/rds/{table}/"):
+        if path.endswith("_manifest.json"):
+            _, df = read_run(lake, path.rsplit("/", 1)[0])
+            if df is not None:
+                keys |= set(df[key].to_list())
+    return keys
+
+
+@pytest.mark.postgres
+def test_first_run_extracts_everything_with_metadata(conn, lake, local_state):
+    results = extract_all(conn, local_state, lake, config=config())
+    by_table = {r.table: r for r in results}
+    for table, result in by_table.items():
+        count = conn.execute(f"SELECT count(*) FROM shop.{table}").fetchone()[0]
+        assert result.rows == count
+    manifest, df = read_run(lake, by_table["orders"].prefix)
+    assert manifest["mode"] == "full" and manifest["row_count"] == 2
+    assert {"_run_id", "_extracted_at", "_wm_from", "_wm_to", "_op"} <= set(df.columns)
+    assert set(df["_op"]) == {"U"}
+
+
+@pytest.mark.postgres
+def test_second_run_only_rereads_the_overlap(conn, lake, local_state):
+    extract_all(conn, local_state, lake, config=config(overlap=0))
+    second = extract_all(conn, local_state, lake, config=config(overlap=0))
+    assert all(r.rows == 0 for r in second)
+    assert all(json.loads(lake.get(f"{r.prefix}/_manifest.json"))["mode"] == "incremental"
+               for r in second)  # fmt: skip
+
+
+@pytest.mark.postgres
+def test_replayed_changes_reach_bronze(conn, lake, local_state, olist, tmp_path):
+    extract_all(conn, local_state, lake, config=config(overlap=0))
+    replay_days(conn, olist, TruthLedger(tmp_path / "ledger"), days=30)
+    results = {r.table: r for r in extract_all(conn, local_state, lake, config=config(overlap=0))}
+    _, orders = read_run(lake, results["orders"].prefix)
+    # o2 was delivered and o3..o5 were placed during the replay
+    assert set(orders["order_id"]) == {"o2", "o3", "o4", "o5"}
+    assert bronze_keys(lake, "orders") == {"o1", "o2", "o3", "o4", "o5"}
+
+
+@pytest.mark.postgres
+def test_soft_deletes_are_flagged(conn, lake, local_state):
+    extract_all(conn, local_state, lake, config=config(overlap=0))
+    conn.execute("UPDATE shop.reviews SET deleted_at = now() WHERE review_id = 'r1'")
+    result = extract_all(conn, local_state, lake, tables=["reviews"], config=config(overlap=0))[0]
+    _, df = read_run(lake, result.prefix)
+    assert df.select("review_id", "_op").rows() == [("r1", "D")]
+
+
+@pytest.mark.postgres
+def test_pagination_returns_every_row_exactly_once(conn, lake, local_state):
+    cfg = replace(no_lag(load_config()["order_status_history"]), chunk_rows=2)
+    result = extract_table(conn, cfg, local_state, lake)
+    manifest, df = read_run(lake, result.prefix)
+    total = conn.execute("SELECT count(*) FROM shop.order_status_history").fetchone()[0]
+    assert len(manifest["files"]) == (total + 1) // 2
+    assert sorted(df["id"]) == list(range(1, total + 1))
+
+
+@pytest.mark.postgres
+def test_crash_before_manifest_leaves_watermark_and_lock_clean(conn, lake, local_state):
+    class Flaky(LocalStore):
+        def put(self, key, data):
+            if key.endswith("_manifest.json"):
+                raise OSError("disk full")
+            super().put(key, data)
+
+    flaky = Flaky(lake.root)
+    cfg = no_lag(load_config()["orders"])
+    with pytest.raises(OSError):
+        extract_table(conn, cfg, local_state, flaky)
+    assert local_state.get("orders").get("watermark") is None
+    assert local_state.get("orders").get("lock_owner") is None
+    retry = extract_table(conn, cfg, local_state, lake)
+    assert retry.rows == 2 and retry.wm_from.year == 1970
+
+
+@pytest.mark.postgres
+def test_late_commit_is_missed_without_overlap_and_caught_with_it(database_url, conn, lake,
+                                                                  local_state):  # fmt: skip
+    """The classic watermark bug: a slow transaction commits a row stamped earlier
+    than the watermark another run has already saved."""
+    for overlap, expect_caught in ((0, False), (600, True)):
+        state = LocalState(lake.root.parent / f"state-{overlap}")
+        cfg = no_lag(load_config()["orders"], overlap=overlap)
+        extract_table(conn, cfg, state, lake)  # baseline
+
+        with psycopg.connect(database_url) as slow:  # a transaction that commits late
+            slow.execute(
+                "UPDATE shop.orders SET status = 'canceled' WHERE order_id = 'o2'"
+            )  # updated_at = this transaction's start time
+            extract_table(conn, cfg, state, lake)  # runs before the commit: can't see it
+            slow.commit()
+
+        result = extract_table(conn, cfg, state, lake)
+        _, df = read_run(lake, result.prefix)
+        caught = df is not None and "o2" in set(df["order_id"])
+        assert caught is expect_caught
+        conn.execute("UPDATE shop.orders SET status = 'shipped' WHERE order_id = 'o2'")
+
+
+@pytest.mark.postgres
+def test_extraction_works_on_s3_and_dynamodb(conn, aws):
+    lake, state = open_store("s3://retail-lake"), open_state("dynamodb://etl_control")
+    results = extract_all(conn, state, lake, tables=["orders"], config=config())
+    assert isinstance(lake, S3Store)
+    manifest, df = read_run(lake, results[0].prefix)
+    assert manifest["row_count"] == 2 == df.height
+    assert state.get("orders")["rows_last_run"] == "2"
+
+
+@pytest.mark.postgres
+def test_unknown_tables_are_rejected(conn, lake, local_state):
+    with pytest.raises(ValueError):
+        extract_all(conn, local_state, lake, tables=["nope"])

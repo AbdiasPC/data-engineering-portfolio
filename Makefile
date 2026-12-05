@@ -10,7 +10,16 @@ DAYS ?= 1
 # Share of browsing sessions to generate; purchases are never sampled
 CLICKSTREAM_SCALE ?= 0.1
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay
+# Data lake and extraction state: local folders by default (free, nothing to set up).
+# `make floci-up` starts a local AWS emulator; then use LAKE_URL=s3://retail-lake and
+# STATE_URL=dynamodb://etl_control with FLOCI=1. Buckets and tables are created automatically.
+LAKE_URL ?= file://data/lake
+STATE_URL ?= file://data/state
+FLOCI ?=
+FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_ID=test \
+	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1,)
+
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract floci-up floci-down
 
 setup: ## Create .venv with the Python version in .python-version and install dev tools
 	@command -v $(UV) >/dev/null 2>&1 || { \
@@ -46,8 +55,8 @@ data-download: ## Download Olist from Kaggle into data/olist (needs a Kaggle API
 	$(UV) pip install --python $(BIN)/python -q kaggle six
 	$(BIN)/kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
-backfill: ## Reset store, ledger and clickstream; load Olist history, keep last REPLAY_DAYS for replay
-	rm -rf data/ledger data/raw/clickstream
+backfill: ## Reset store, ledger, clickstream and lake; load Olist history, keep last REPLAY_DAYS for replay
+	rm -rf data/ledger data/raw/clickstream data/lake data/state
 	$(BIN)/python -m retail.backfill --olist-dir data/olist --database-url $(DATABASE_URL) \
 		--replay-days $(REPLAY_DAYS) --seed $(SEED) --reset
 
@@ -58,3 +67,13 @@ replay: ## Replay the next DAYS simulated days: store changes and clickstream (m
 	$(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
 		--database-url $(DATABASE_URL) --days $(DAYS) \
 		--clickstream-dir data/raw/clickstream --clickstream-scale $(CLICKSTREAM_SCALE)
+
+extract: ## Extract store changes since the last run into the bronze layer of the lake
+	$(FLOCI_ENV) $(BIN)/python -m retail.extract --database-url $(DATABASE_URL) \
+		--lake $(LAKE_URL) --state $(STATE_URL)
+
+floci-up: ## Start the Floci local AWS emulator (S3, DynamoDB and more) on port 4566
+	docker run -d --name floci -p 4566:4566 floci/floci:latest
+
+floci-down: ## Stop and remove the Floci emulator
+	docker rm -f floci

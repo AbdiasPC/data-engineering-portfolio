@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** in progress: data sources done (store backfill, daily replay, clickstream); ingestion next
+**Status:** in progress: data sources and store extraction done; clickstream compaction next
 
 ## Business problem
 
@@ -28,7 +28,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Backfill (`backfill.py`) | Loads everything before the last 90 days, exactly as the store looked then | Done |
 | Daily replay (`replay.py`) | New orders, status changes, reviews and price changes, day by day, recorded in the truth ledger | Done |
 | Clickstream (`clickstream.py`) | Web sessions around the real orders, so the funnel reconciles with sales | Done |
-| Ingestion | Incremental extraction from the store and clickstream into the data lake | Next |
+| Store extraction (`extract.py`) | Incremental extraction of every store table into bronze Parquet, with watermarks, locks and manifests | Done |
+| Clickstream compaction | Raw JSON events into bronze Parquet | Next |
 
 ## Run it locally
 
@@ -40,6 +41,7 @@ make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
 make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
 make replay DAYS=30  # replay the next 30 simulated days, store and clickstream (run again to continue)
+make extract         # extract store changes since the last run into data/lake/bronze
 make test-db         # all tests, including the Postgres ones
 ```
 
@@ -79,6 +81,36 @@ Olist has no web events, so they're generated around the orders replayed each da
 - **Channels:** Google ads, organic search, direct, Facebook, email and Instagram. Email (2×) and direct (1.5×) convert better than average; paid and organic social worse (0.6×). **Devices:** 60% mobile, 35% desktop, 5% tablet.
 - **Realistic problems:** about 1% of events duplicated (same `event_id`), 1% arriving one or two days late (in `hour=00` of the arrival day, file `late-from-<day>`), and 15% of sessions from a newer app sending `schema_version` 2 with an extra `app_version` field. Every duplicate and delay is recorded in the truth ledger.
 - **Sampling:** `CLICKSTREAM_SCALE` (default 0.1 locally) keeps a share of *browsing* sessions only. Purchases are never sampled, so they always match orders. At full scale, a day is about 8,000 sessions and 30,000 events.
+
+### Incremental extraction
+
+`make extract` copies what changed in the store since the last run into the lake's bronze layer, one folder per table and run:
+
+```
+data/lake/bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/part-0000.parquet
+data/lake/bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/_manifest.json
+```
+
+For each table (configured in `config/tables.toml`):
+
+1. **Lock** the table and read its watermark (`data/state/<table>.json`, or DynamoDB).
+2. **Window:** rows with `updated_at` in *(watermark − 10 min, database now − 30 s]*. The 30 s lag leaves transactions still committing out of this run. The 10 min overlap rereads a little, so a slow transaction stamped before the last watermark is still caught; the tests reproduce that bug without the overlap and show the fix.
+3. **Read** in pages of 50,000 rows ordered by `updated_at` and primary key, in a read-only transaction with a 60 s timeout.
+4. **Write** Parquet (zstd) with `_run_id`, `_extracted_at`, `_wm_from`, `_wm_to` and `_op` (`D` for soft-deleted rows), then the manifest.
+5. **Commit** the watermark only after the manifest exists. A crash before that leaves files without a manifest, which downstream ignores, and the next run rereads the same window.
+
+Bronze is append-only, so a row can appear more than once (overlap, reruns). The silver layer deduplicates.
+
+Because of the lag, rows written in the last 30 seconds wait for the next run: running `make extract` straight after `make backfill` or `make replay` may report 0 rows for some tables. Nothing is lost; the next run picks them up.
+
+**Local or AWS, nothing to create by hand.** By default the lake and state are local folders. To use the Floci AWS emulator instead:
+
+```bash
+make floci-up
+make extract FLOCI=1 LAKE_URL=s3://retail-lake STATE_URL=dynamodb://etl_control
+```
+
+The bucket and the state table are created automatically on first use. On real AWS they'll come from Terraform, with short-lived credentials and no access keys.
 
 ### Two kinds of time
 
