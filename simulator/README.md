@@ -21,11 +21,11 @@ A shared, deterministic data simulator that every scenario plugs into. It produc
 from desim import FaultInjector, FaultSpec, MemorySink, TruthLedger, simulate_day
 
 result = simulate_day(
-    my_scenario,                       # says what really happened, per entity
+    my_scenario,  # says what really happened, per entity
     day,
     base_seed=2026,
     ledger=TruthLedger("data/ledger"),
-    sink=MemorySink(),                 # later: Postgres, S3 files, a mock API...
+    sink=MemorySink(),  # later: Postgres, S3 files, a mock API...
     faults={"orders": FaultInjector([FaultSpec("duplicate", 0.05)])},
 )
 ```
