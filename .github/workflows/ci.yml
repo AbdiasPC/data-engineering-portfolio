@@ -52,3 +52,27 @@ jobs:
 
       - name: Test
         run: pytest
+
+  airflow-dags:
+    name: Airflow DAGs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AIRFLOW_VERSION: "3.2.2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+
+      # Airflow in its own environment, pinned with its official constraints
+      - name: Install Airflow
+        run: >
+          pip install "apache-airflow==${AIRFLOW_VERSION}" pytest pyyaml
+          --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-3.12.txt"
+
+      - name: Check the DAGs
+        run: pytest -q platform/airflow/tests

@@ -1,0 +1,47 @@
+# Values for the official Apache Airflow Helm chart (version pinned in the
+# Makefile), sized for a laptop.
+
+# Tasks run inside the scheduler pod: no Celery workers, no Redis.
+executor: LocalExecutor
+
+# Our image: the official one plus the pipeline code, dbt project and DAGs.
+# It's loaded straight into the kind node, never pulled from a registry.
+images:
+  airflow:
+    repository: retail-airflow
+    tag: local # replaced on every deploy by make airflow-up
+    pullPolicy: Never
+
+# Not needed locally.
+statsd:
+  enabled: false
+triggerer:
+  enabled: false # no deferrable tasks in our DAGs
+
+# Login for the local UI. Fine for a laptop; never reuse it anywhere else.
+createUserJob:
+  defaultUser:
+    username: admin
+    password: admin
+
+# What the DAG needs: the store database and the shared data folder.
+env:
+  - name: RETAIL_DATABASE_URL
+    # The store's Postgres container joins the cluster's Docker network as
+    # "retail-db" (make airflow-up does that), so pods reach it by name.
+    value: postgresql://postgres:postgres@retail-db:5432/postgres
+  - name: RETAIL_DATA_DIR
+    value: /opt/retail/data
+  - name: RETAIL_CLICKSTREAM_SCALE
+    value: "0.1"
+  - name: RETAIL_SCHEDULE
+    value: "@hourly" # one simulated day per real hour; trigger by hand for more
+
+volumes:
+  - name: retail-data
+    hostPath:
+      path: /data # the repository's data/ folder, mounted into the node by kind
+      type: Directory
+volumeMounts:
+  - name: retail-data
+    mountPath: /opt/retail/data

@@ -302,6 +302,11 @@ def main(argv: list[str] | None = None) -> None:
         "--clickstream-scale", type=float, default=0.1,
         help="share of browsing sessions to generate (purchases are never sampled)",
     )  # fmt: skip
+    parser.add_argument(
+        "--finished-exit-code", type=int, default=0,
+        help="exit code when the replay window is already finished (an orchestrator "
+        "can map it to 'skipped')",
+    )  # fmt: skip
     args = parser.parse_args(argv)
     click_dir = args.clickstream_dir if str(args.clickstream_dir) not in ("", ".") else None
 
@@ -314,6 +319,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if not results:
         print("The replay window is finished; nothing left to replay.")
+        if args.finished_exit_code:
+            raise SystemExit(args.finished_exit_code)
     for r in results:
         counts = r.store.truth_counts
         line = (
