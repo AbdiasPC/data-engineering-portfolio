@@ -8,7 +8,7 @@ Each project starts from a business problem, not a tool. A shared simulator gene
 
 | # | Project | Market | Business problem | Status |
 |---|---|---|---|---|
-| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Design complete |
+| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | In progress |
 | 02 | [Payments settlement](scenarios/02-payments-settlement/) | Payments / financial services | Reconcile every sale to a payout; catch fee leakage and chargebacks | Planned |
 | 03 | [SaaS revenue](scenarios/03-saas-revenue/) | B2B software | Recurring revenue movements and how long it takes to earn back acquisition cost | Planned |
 | 04 | [Streaming engagement](scenarios/04-streaming-engagement/) | Streaming media | Spot falling engagement before subscribers cancel | Planned |
@@ -34,10 +34,10 @@ docs/        source for the portfolio website
 
 ## Getting started
 
-Requires Python 3.12+ and `make`.
+Requires [uv](https://docs.astral.sh/uv/) (on macOS: `brew install uv`) and `make`. You don't need to install Python yourself: `make setup` uses the version pinned in `.python-version` and uv downloads it if it's missing.
 
 ```bash
-make setup   # create a virtual environment and install dev tools
+make setup   # create .venv with the pinned Python and install dev tools
 make lint    # check code style
 make test    # run the tests
 ```
