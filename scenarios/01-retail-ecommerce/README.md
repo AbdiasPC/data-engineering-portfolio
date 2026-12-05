@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** in progress: historical backfill done; daily replay and clickstream next
+**Status:** in progress: backfill and daily replay done; clickstream next
 
 ## Business problem
 
@@ -26,8 +26,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Date shift and status timeline (`timeline.py`) | Moves Olist forward by whole weeks; rebuilds each order's status history and the store as of any moment | Done |
 | Store schema (`sql/schema.sql`) | Postgres tables with soft deletes, `updated_at` triggers for incremental extraction, status history, simulation state | Done |
 | Backfill (`backfill.py`) | Loads everything before the last 90 days, exactly as the store looked then | Done |
-| Daily replay | New orders, status changes, reviews and price changes, day by day, recorded in the truth ledger | Next |
-| Clickstream | Web sessions around the real orders, so the funnel reconciles with sales | Planned |
+| Daily replay (`replay.py`) | New orders, status changes, reviews and price changes, day by day, recorded in the truth ledger | Done |
+| Clickstream | Web sessions around the real orders, so the funnel reconciles with sales | Next |
 
 ## Run it locally
 
@@ -38,6 +38,7 @@ make setup           # Python environment (pinned Python, via uv)
 make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
 make backfill        # load history; the last 90 days are kept for the replay
+make replay DAYS=30  # replay the next 30 simulated days (run again to continue)
 make test-db         # all tests, including the Postgres ones
 ```
 
@@ -53,6 +54,19 @@ Olist only records each order's final status and a few milestone timestamps, so 
 - Orders that end canceled, unavailable, invoiced or processing reach that status one day after their last known milestone (an assumption; Olist has no timestamp for it).
 - Milestones recorded out of order in the source are moved forward, so a status never goes back in time.
 - A product's starting list price is the median price it sold for.
+
+### How the replay works
+
+Each simulated day, in one database transaction:
+
+1. The day's truth is worked out from Olist: new orders (with customers, items and payments), status changes of existing orders, reviews written that day, and a few seeded product price changes.
+2. The truth is recorded in the ledger (`data/ledger/retail/day=YYYY-MM-DD/`).
+3. The changes are written to the store: new rows are inserted, changed orders updated (which moves their `updated_at`), and the status history and prices updated.
+4. The simulation clock advances.
+
+If anything fails, the whole day rolls back and can simply be run again. A day can't be applied twice, and the replay stops by itself at the end of the window. Replaying in steps (`DAYS=10` three times) gives exactly the same store as one run of 30 days.
+
+Orders placed near the end of the window keep their in-progress status: the events that would finish them fall after the last simulated day.
 
 ### Two kinds of time
 

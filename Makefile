@@ -6,8 +6,9 @@ BIN := $(VENV)/bin
 DATABASE_URL ?= postgresql://postgres:postgres@localhost:5432/postgres
 REPLAY_DAYS ?= 90
 SEED ?= 2026
+DAYS ?= 1
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay
 
 setup: ## Create .venv with the Python version in .python-version and install dev tools
 	@command -v $(UV) >/dev/null 2>&1 || { \
@@ -49,3 +50,7 @@ backfill: ## Load Olist history into the store, keeping the last REPLAY_DAYS for
 
 clean: ## Remove the virtual environment and caches
 	rm -rf $(VENV) .pytest_cache .ruff_cache
+
+replay: ## Replay the next DAYS simulated days into the store (e.g. make replay DAYS=30)
+	$(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
+		--database-url $(DATABASE_URL) --days $(DAYS)
