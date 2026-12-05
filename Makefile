@@ -39,7 +39,8 @@ db-down: ## Stop and remove the local Postgres container
 	docker rm -f retail-db
 
 data-download: ## Download Olist from Kaggle into data/olist (needs a Kaggle API token)
-	$(UV) pip install --python $(BIN)/python -q kaggle
+	@# six: the Kaggle CLI imports it without declaring it as a dependency
+	$(UV) pip install --python $(BIN)/python -q kaggle six
 	$(BIN)/kaggle datasets download -d olistbr/brazilian-ecommerce -p data/olist --unzip
 
 backfill: ## Load Olist history into the store, keeping the last REPLAY_DAYS for replay
