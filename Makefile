@@ -35,6 +35,7 @@ TF_LOCAL := platform/terraform/envs/local
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
+.PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
 .PHONY: tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
 
 # Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
@@ -205,3 +206,47 @@ airflow-trigger: ## Run the retail pipeline for the next simulated day now
 		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
 	done; \
 	$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- airflow dags trigger retail_daily
+
+# --- BI prototype: Superset on the gold layer ---------------------------------------
+SUPERSET_VERSION ?= 6.1.0
+BI_DIR := scenarios/01-retail-ecommerce/bi
+BI_DATA := data/bi
+# Superset reads this copy of gold, never the warehouse Airflow rebuilds every hour
+BI_SNAPSHOT := $(BI_DATA)/retail.duckdb
+
+bi-snapshot: ## Copy the gold tables into data/bi/retail.duckdb for Superset
+	$(BIN)/python -m retail.bi snapshot --warehouse $(WAREHOUSE_PATH) --out $(BI_SNAPSHOT)
+
+bi-bundle: bi-snapshot ## Generate the Superset dashboards bundle from bi/measures.yml and bi/dashboards.yml
+	$(BIN)/python -m retail.bi bundle --bi-dir $(BI_DIR) --snapshot $(BI_SNAPSHOT) \
+		--database-uri duckdb:////app/bi/retail.duckdb --out $(BI_DATA)/bundle.zip
+
+bi-image: ## Build the Superset image, with the pipeline's DuckDB version
+	docker build -f platform/superset/Dockerfile --build-arg SUPERSET_VERSION=$(SUPERSET_VERSION) \
+		--build-arg DUCKDB_VERSION=$$($(BIN)/python -c "import duckdb; print(duckdb.__version__)") \
+		-t retail-superset:$(SUPERSET_VERSION) .
+
+bi-up: bi-image bi-bundle ## Start Superset on http://localhost:8088 (admin / admin) with the retail dashboards
+	mkdir -p data/superset && chmod a+rwx data/superset
+	@test -s data/superset/secret_key || $(BIN)/python -c "import secrets; print(secrets.token_urlsafe(42))" > data/superset/secret_key
+	@docker rm -f superset >/dev/null 2>&1 || true
+	docker run -d --name superset -p 8088:8088 \
+		-e SUPERSET_SECRET_KEY="$$(cat data/superset/secret_key)" \
+		-v $(CURDIR)/data/superset:/app/superset_home -v $(CURDIR)/$(BI_DATA):/app/bi:ro \
+		retail-superset:$(SUPERSET_VERSION)
+	@for i in $$(seq 1 60); do curl -sf http://localhost:8088/health >/dev/null && break; sleep 2; done
+	docker exec superset superset db upgrade
+	@docker exec superset superset fab create-admin --username admin --firstname Admin \
+		--lastname Local --email admin@localhost --password admin || true
+	docker exec superset superset init
+	docker exec superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
+	@echo "Superset is up: http://localhost:8088 (admin / admin), dashboards under 'Retail'."
+
+bi-refresh: bi-bundle ## Refresh the dashboards with the latest gold (Superset keeps running)
+	docker exec superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
+
+bi-check: ## Run every dashboard chart through Superset and report its result
+	docker exec superset python /app/bi-tools/check_dashboards.py $(BI_CHECK_ARGS)
+
+bi-down: ## Stop Superset (dashboards and users stay in data/superset)
+	docker rm -f superset

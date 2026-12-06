@@ -170,3 +170,36 @@ models:
       - unique_combination:
           arguments:
             columns: [date_key, utm_source, utm_medium, device]
+
+  # --- Shaped for BI tools: joins done, yes/no facts as 0/1 numbers ------------
+  - name: bi_orders
+    description: One row per order for BI tools (Superset, QuickSight). Rates are ratios of the 0/1 flag sums.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: previous_experience
+        data_tests:
+          - accepted_values:
+              arguments:
+                values:
+                  - 1. First order
+                  - 2. After a late order
+                  - 3. After a 1-2 star order
+                  - 4. After a good order
+      - name: late_flag
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+
+  - name: bi_sales_daily
+    description: Daily sales by category and region for BI tools.
+
+  - name: bi_funnel_daily
+    description: Daily website funnel by channel and device for BI tools.
+
+  - name: bi_customers
+    description: One row per customer for BI tools.
+    columns:
+      - name: customer_key
+        data_tests: [unique, not_null]
