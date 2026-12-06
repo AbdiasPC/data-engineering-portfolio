@@ -1,8 +1,25 @@
 retail:
-  target: local
+  # local: the lake is a folder. s3: the lake is an S3 bucket (Floci now, AWS
+  # later). The Makefile picks s3 with FLOCI=1.
+  target: "{{ env_var('DBT_TARGET', 'local') }}"
   outputs:
     local:
       type: duckdb
       # The local warehouse file (the Makefile sets WAREHOUSE_PATH)
       path: "{{ env_var('WAREHOUSE_PATH') }}"
       threads: 4
+    s3:
+      type: duckdb
+      path: "{{ env_var('WAREHOUSE_PATH') }}"
+      threads: 4
+      # DuckDB reads the lake straight from S3. On Floci the endpoint, path-style
+      # URLs and plain HTTP come from the Makefile; the defaults fit real AWS.
+      extensions:
+        - httpfs
+      settings:
+        s3_region: "{{ env_var('AWS_DEFAULT_REGION', 'us-east-1') }}"
+        s3_endpoint: "{{ env_var('DUCKDB_S3_ENDPOINT', 's3.amazonaws.com') }}"
+        s3_url_style: "{{ env_var('DUCKDB_S3_URL_STYLE', 'vhost') }}"
+        s3_use_ssl: "{{ env_var('DUCKDB_S3_USE_SSL', 'true') }}"
+        s3_access_key_id: "{{ env_var('AWS_ACCESS_KEY_ID', '') }}"
+        s3_secret_access_key: "{{ env_var('AWS_SECRET_ACCESS_KEY', '') }}"

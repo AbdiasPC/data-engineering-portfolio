@@ -1,0 +1,44 @@
+variable "environment" {
+  description = "Where this runs: local (Floci) or aws. Used in names and tags."
+  type        = string
+
+  validation {
+    condition     = contains(["local", "aws"], var.environment)
+    error_message = "environment must be local or aws."
+  }
+}
+
+variable "lake_bucket_name" {
+  description = "S3 bucket for the data lake (bronze layer). Bucket names are global on AWS, so the aws environment should add a unique suffix."
+  type        = string
+}
+
+variable "state_table_name" {
+  description = "DynamoDB table holding the extraction watermarks and run locks."
+  type        = string
+  default     = "etl_control"
+}
+
+variable "catalog_database_name" {
+  description = "Glue Data Catalog database where Athena will find the lake's tables."
+  type        = string
+  default     = "retail_lake"
+}
+
+variable "noncurrent_version_days" {
+  description = "Days to keep overwritten or deleted object versions in the lake before they expire."
+  type        = number
+  default     = 30
+}
+
+variable "allow_destroy" {
+  description = "Let terraform destroy remove a non-empty bucket and the state table. True only for disposable environments."
+  type        = bool
+  default     = false
+}
+
+variable "tags" {
+  description = "Extra tags for every resource."
+  type        = map(string)
+  default     = {}
+}

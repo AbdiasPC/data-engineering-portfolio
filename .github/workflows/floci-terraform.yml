@@ -1,0 +1,124 @@
+name: Floci and Terraform
+
+# The infrastructure as code, checked two ways: Terraform is formatted and
+# valid, and it really builds the retail storage on Floci, where the whole
+# pipeline then runs on emulated S3 and DynamoDB, with the same make targets
+# used on a laptop.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - platform/terraform/**
+      - platform/scripts/**
+      - scenarios/01-retail-ecommerce/**
+      - simulator/**
+      - Makefile
+      - pyproject.toml
+      - .github/workflows/floci-terraform.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: floci-terraform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pipeline-on-floci:
+    name: Terraform on Floci, then the pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BIN_DIR: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the pipeline
+        run: |
+          pip install -e .
+          echo "BIN_DIR=$(dirname "$(which python)")" >> "$GITHUB_ENV"
+
+      - name: Download pinned tools (terraform included)
+        run: make tools
+
+      - name: Terraform format and validate
+        run: make infra-check
+
+      - name: Pipeline refuses missing infrastructure
+        run: |
+          make floci-up
+          mkdir -p data/raw/clickstream
+          if make compact FLOCI=1 BIN="$BIN_DIR" 2> err.txt; then
+            echo "compaction should fail before Terraform has run"; exit 1
+          fi
+          cat err.txt
+          grep -q "make infra-up" err.txt
+
+      - name: Create the infrastructure with Terraform
+        run: make infra-up
+
+      - name: Store database with test data
+        run: |
+          make db-up
+          until docker exec retail-db pg_isready -U postgres -h localhost; do sleep 1; done
+          sleep 2
+          python -c "
+          import sys; from pathlib import Path
+          sys.path.insert(0, 'scenarios/01-retail-ecommerce/tests')
+          from olist_fixture import write_fixture
+          write_fixture(Path('data/olist'))"
+          make backfill BIN="$BIN_DIR" REPLAY_DAYS=3
+
+      - name: Run the pipeline on emulated S3 and DynamoDB
+        run: |
+          make ingest FLOCI=1 BIN="$BIN_DIR"
+          make replay BIN="$BIN_DIR" DAYS=3 CLICKSTREAM_SCALE=1.0
+          sleep 35  # the extraction's safety lag
+          make ingest FLOCI=1 BIN="$BIN_DIR"
+          make transform FLOCI=1 BIN="$BIN_DIR"
+
+      - name: Check the lake, the state and the warehouse
+        run: |
+          python - <<'PY'
+          import boto3, duckdb
+          aws = dict(endpoint_url="http://localhost:4566", region_name="us-east-1",
+                     aws_access_key_id="test", aws_secret_access_key="test")
+          keys = [o["Key"] for page in boto3.client("s3", **aws).get_paginator("list_objects_v2")
+                  .paginate(Bucket="retail-lake") for o in page.get("Contents", [])]
+          assert any(k.startswith("bronze/rds/orders/") for k in keys), keys[:5]
+          assert any(k.startswith("bronze/clickstream/") for k in keys), keys[:5]
+          items = boto3.client("dynamodb", **aws).scan(TableName="etl_control")["Items"]
+          assert {i["source_table"]["S"] for i in items} >= {"orders", "order_items"}
+          con = duckdb.connect("data/warehouse/retail.duckdb", read_only=True)
+          orders = con.execute("SELECT count(*) FROM gold.fact_order_fulfillment").fetchone()[0]
+          print(f"{len(keys)} objects in the lake, {len(items)} watermarks, {orders} orders in gold")
+          assert orders == 5
+          PY
+
+      - name: Terraform still matches what exists (no drift)
+        run: .tools/bin/terraform -chdir=platform/terraform/envs/local plan -input=false -detailed-exitcode
+
+      - name: Floci keeps its data across a restart
+        run: |
+          make floci-down
+          make floci-up
+          .tools/bin/terraform -chdir=platform/terraform/envs/local plan -input=false -detailed-exitcode
+          python - <<'PY'
+          import boto3
+          s3 = boto3.client("s3", endpoint_url="http://localhost:4566", region_name="us-east-1",
+                            aws_access_key_id="test", aws_secret_access_key="test")
+          assert s3.list_objects_v2(Bucket="retail-lake", Prefix="bronze/")["KeyCount"] > 0
+          print("The lake survived the restart.")
+          PY
+
+      - name: Diagnostics
+        if: failure()
+        run: docker logs floci 2>&1 | tail -n 100 || true

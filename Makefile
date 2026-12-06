@@ -11,36 +11,47 @@ DAYS ?= 1
 CLICKSTREAM_SCALE ?= 0.1
 
 # Data lake and extraction state: local folders by default (free, nothing to set up).
-# `make floci-up` starts a local AWS emulator; then use LAKE_URL=s3://retail-lake and
-# STATE_URL=dynamodb://etl_control with FLOCI=1. Buckets and tables are created automatically.
-LAKE_URL ?= file://data/lake
-STATE_URL ?= file://data/state
+# With FLOCI=1 they live on Floci, the local AWS emulator, instead: an S3 bucket
+# and a DynamoDB table that Terraform creates (`make infra-up` first). The
+# pipeline never creates them itself.
 FLOCI ?=
+FLOCI_IMAGE ?= floci/floci:2.6.0
+FLOCI_ENDPOINT ?= http://localhost:4566
+LAKE_URL ?= $(if $(FLOCI),s3://retail-lake,file://data/lake)
+STATE_URL ?= $(if $(FLOCI),dynamodb://etl_control,file://data/state)
+# Floci accepts any credentials: these are placeholders, not secrets
+FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=$(FLOCI_ENDPOINT) AWS_ACCESS_KEY_ID=test \
+	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+	DUCKDB_S3_ENDPOINT=$(patsubst http://%,%,$(FLOCI_ENDPOINT)) DUCKDB_S3_URL_STYLE=path \
+	DUCKDB_S3_USE_SSL=false,)
 
-# Local warehouse built by dbt from the lake (silver layer)
+# Local warehouse built by dbt from the lake (silver and gold)
 WAREHOUSE_PATH ?= $(CURDIR)/data/warehouse/retail.duckdb
 DBT_DIR := scenarios/01-retail-ecommerce/dbt
-DBT_ENV = LAKE_PATH=$(CURDIR)/data/lake WAREHOUSE_PATH=$(WAREHOUSE_PATH) \
+DBT_ENV = DBT_TARGET=$(if $(FLOCI),s3,local) LAKE_PATH=$(if $(FLOCI),$(LAKE_URL),$(CURDIR)/data/lake) \
+	WAREHOUSE_PATH=$(WAREHOUSE_PATH) \
 	DBT_SEND_ANONYMOUS_USAGE_STATS=false
-FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_ID=test \
-	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1,)
+TF_LOCAL := platform/terraform/envs/local
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
+.PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
 
 # Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
 CLUSTER ?= data-platform
-# kind, kubectl and helm are downloaded into the repository by `make tools`, at
+# kind, kubectl, helm and terraform are downloaded into the repository by `make tools`, at
 # these versions, and every target uses those copies first
 KIND_VERSION ?= v0.33.0
 KUBECTL_VERSION ?= v1.37.0
 HELM_VERSION ?= v4.3.2
+TERRAFORM_VERSION ?= v1.17.3
 TOOLS_BIN := $(CURDIR)/.tools/bin
 # Called by full path: macOS ships make 3.81, which runs simple commands with
 # its original PATH and would miss tools added to it here.
 KIND := $(TOOLS_BIN)/kind
 KUBECTL := $(TOOLS_BIN)/kubectl
 HELM := $(TOOLS_BIN)/helm
+TERRAFORM := $(TOOLS_BIN)/terraform
 AIRFLOW_VERSION ?= 3.2.2
 AIRFLOW_CHART_VERSION ?= 1.22.0
 AIRFLOW_NS ?= airflow
@@ -48,7 +59,7 @@ AIRFLOW_NS ?= airflow
 AIRFLOW_IMAGE := retail-airflow:local-$(shell date +%Y%m%d%H%M%S)
 AIRFLOW_VENV := .venv-airflow
 
-setup: ## Create .venv (Python version in .python-version) and download kind, kubectl and helm
+setup: ## Create .venv (Python version in .python-version) and download kind, kubectl, helm and terraform
 	@command -v $(UV) >/dev/null 2>&1 || { \
 		echo "uv is not installed. On macOS: brew install uv"; \
 		echo "Other systems: https://docs.astral.sh/uv/getting-started/installation/"; \
@@ -107,13 +118,34 @@ ingest: extract compact ## Extract the store and compact the clickstream into br
 
 transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
-	$(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+	$(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
-floci-up: ## Start the Floci local AWS emulator (S3, DynamoDB and more) on port 4566
-	docker run -d --name floci -p 4566:4566 floci/floci:latest
+floci-up: ## Start Floci, the local AWS emulator, on port 4566 (data kept in data/floci)
+	mkdir -p data/floci
+	@docker start floci >/dev/null 2>&1 || docker run -d --name floci -p 4566:4566 \
+		-e FLOCI_STORAGE_MODE=persistent -v $(CURDIR)/data/floci:/app/data $(FLOCI_IMAGE)
+	@for i in $$(seq 1 30); do curl -sf $(FLOCI_ENDPOINT)/_floci/health >/dev/null && exit 0; sleep 1; done; \
+	echo "Floci didn't become ready: docker logs floci"; exit 1
 
-floci-down: ## Stop and remove the Floci emulator
+floci-down: ## Stop Floci (its data stays in data/floci for the next floci-up)
 	docker rm -f floci
+
+infra-up: floci-up tools ## Create the lake bucket, state table and catalog on Floci with Terraform
+	$(TERRAFORM) -chdir=$(TF_LOCAL) init -input=false -upgrade=false
+	$(TERRAFORM) -chdir=$(TF_LOCAL) apply -input=false -auto-approve
+	@echo "Ready. Run the pipeline on Floci with FLOCI=1, e.g. make ingest FLOCI=1"
+
+infra-plan: tools ## Show what Terraform would change on Floci (nothing, if all is in sync)
+	$(TERRAFORM) -chdir=$(TF_LOCAL) init -input=false -upgrade=false
+	$(TERRAFORM) -chdir=$(TF_LOCAL) plan -input=false
+
+infra-destroy: tools ## Delete the Floci lake, state table and catalog (the data in them is lost)
+	$(TERRAFORM) -chdir=$(TF_LOCAL) destroy -input=false -auto-approve
+
+infra-check: tools ## Check Terraform formatting and validate every environment (no emulator needed)
+	$(TERRAFORM) fmt -check -recursive platform/terraform
+	$(TERRAFORM) -chdir=$(TF_LOCAL) init -input=false -backend=false -upgrade=false
+	$(TERRAFORM) -chdir=$(TF_LOCAL) validate
 
 test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned with its constraints)
 	$(UV) venv -q --allow-existing --python 3.12 $(AIRFLOW_VENV)
@@ -121,8 +153,9 @@ test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned wit
 		--constraint https://raw.githubusercontent.com/apache/airflow/constraints-$(AIRFLOW_VERSION)/constraints-3.12.txt
 	$(AIRFLOW_VENV)/bin/pytest -q platform/airflow/tests
 
-tools: ## Download kind, kubectl and helm (pinned versions, checksums verified) into .tools/bin
+tools: ## Download kind, kubectl, helm and terraform (pinned, checksums verified) into .tools/bin
 	@KIND_VERSION=$(KIND_VERSION) KUBECTL_VERSION=$(KUBECTL_VERSION) HELM_VERSION=$(HELM_VERSION) \
+		TERRAFORM_VERSION=$(TERRAFORM_VERSION) \
 		TOOLS_BIN=$(TOOLS_BIN) platform/scripts/install-tools.sh
 
 platform-check: tools ## Check that Docker is installed and running (kind, kubectl and helm come from make tools)
@@ -144,6 +177,7 @@ airflow-image: tools ## Build the Airflow image with the pipeline code and load 
 
 airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with the current code
 	@docker network connect kind retail-db 2>/dev/null || true  # the store, reachable as retail-db
+	@docker network connect kind floci 2>/dev/null || true  # Floci, if running, as floci
 	@# finished setup jobs can't be changed: remove them so this deploy runs them again
 	@$(KUBECTL) delete job --namespace $(AIRFLOW_NS) --ignore-not-found \
 		airflow-run-airflow-migrations airflow-create-user >/dev/null 2>&1 || true

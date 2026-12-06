@@ -41,7 +41,7 @@ import polars as pl
 import psycopg
 from psycopg import sql
 
-from retail.lake import ObjectStore, open_store
+from retail.lake import MissingInfrastructure, ObjectStore, open_store
 from retail.state import LockedError, WatermarkState, open_state
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -227,6 +227,8 @@ def main(argv: list[str] | None = None) -> None:
             )
         except LockedError as error:
             raise SystemExit(f"another extraction is running: {error}") from error
+        except MissingInfrastructure as error:
+            raise SystemExit(str(error)) from error
     for r in results:
         print(f"{r.table:>22}: {r.rows:>8,} rows in {r.files} file(s)  -> {r.prefix}")
 

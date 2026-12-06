@@ -33,6 +33,8 @@ from urllib.parse import urlparse
 import boto3
 from botocore.exceptions import ClientError
 
+from retail.lake import MissingInfrastructure
+
 LOCK_TTL = timedelta(minutes=20)
 
 
@@ -120,6 +122,16 @@ class DynamoState:
         self.client = client or boto3.client("dynamodb")
         self.lock_ttl = lock_ttl
 
+    def check(self) -> None:
+        """Fail clearly if the table doesn't exist (Terraform creates it)."""
+        try:
+            self.client.describe_table(TableName=self.table_name)
+        except ClientError as error:
+            raise MissingInfrastructure(
+                f"table {self.table_name!r} doesn't exist or isn't reachable. The state "
+                "table is created by Terraform: run `make infra-up` (Floci) first."
+            ) from error
+
     def create_table(self) -> None:
         """Create the state table (on-demand billing) if it doesn't exist."""
         try:
@@ -195,8 +207,12 @@ class DynamoState:
         return {k: next(iter(v.values())) for k, v in item.items()}
 
 
-def open_state(url: str, create: bool = True) -> WatermarkState:
-    """Open ``file://path`` or ``dynamodb://table-name``, creating the table if needed."""
+def open_state(url: str, create: bool = False) -> WatermarkState:
+    """Open ``file://path`` or ``dynamodb://table-name``.
+
+    A DynamoDB table must already exist (Terraform creates it); ``create=True``
+    makes it instead, for tests and throwaway setups.
+    """
     parsed = urlparse(url)
     if parsed.scheme == "file":
         return LocalState(parsed.netloc + parsed.path)
@@ -205,5 +221,7 @@ def open_state(url: str, create: bool = True) -> WatermarkState:
         if create:
             state.create_table()
             state.client.get_waiter("table_exists").wait(TableName=parsed.netloc)
+        else:
+            state.check()
         return state
     raise ValueError(f"unsupported state URL {url!r}; use file://… or dynamodb://…")

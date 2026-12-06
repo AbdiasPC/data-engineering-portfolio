@@ -87,8 +87,18 @@ class S3Store:
         self.client = client or boto3.client("s3")
         self.url = f"s3://{bucket}/{self.prefix}".rstrip("/")
 
+    def check(self) -> None:
+        """Fail clearly if the bucket doesn't exist (Terraform creates it)."""
+        try:
+            self.client.head_bucket(Bucket=self.bucket)
+        except ClientError as error:
+            raise MissingInfrastructure(
+                f"bucket {self.bucket!r} doesn't exist or isn't reachable. The lake is "
+                "created by Terraform: run `make infra-up` (Floci) first."
+            ) from error
+
     def ensure(self) -> None:
-        """Create the bucket if it doesn't exist yet."""
+        """Create the bucket if it doesn't exist yet (tests and throwaway setups only)."""
         try:
             self.client.head_bucket(Bucket=self.bucket)
         except ClientError:
@@ -125,14 +135,22 @@ class S3Store:
         return sorted(keys)
 
 
-def open_store(url: str, create: bool = True) -> ObjectStore:
-    """Open ``file://path`` or ``s3://bucket/prefix``, creating the bucket if needed."""
+class MissingInfrastructure(RuntimeError):
+    """A bucket or table the pipeline expects hasn't been created."""
+
+
+def open_store(url: str, create: bool = False) -> ObjectStore:
+    """Open ``file://path`` or ``s3://bucket/prefix``.
+
+    An S3 bucket must already exist: infrastructure is Terraform's job, so the
+    pipeline needs no permission to create buckets. ``create=True`` makes it
+    instead, for tests and throwaway setups.
+    """
     parsed = urlparse(url)
     if parsed.scheme == "file":
         return LocalStore(parsed.netloc + parsed.path)
     if parsed.scheme == "s3":
         store = S3Store(parsed.netloc, parsed.path)
-        if create:
-            store.ensure()
+        store.ensure() if create else store.check()
         return store
     raise ValueError(f"unsupported lake URL {url!r}; use file://… or s3://…")

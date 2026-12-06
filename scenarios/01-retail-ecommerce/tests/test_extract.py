@@ -13,7 +13,7 @@ from moto import mock_aws
 from desim import TruthLedger
 from retail.backfill import run
 from retail.extract import TableConfig, extract_all, extract_table, load_config
-from retail.lake import LocalStore, S3Store, open_store
+from retail.lake import LocalStore, MissingInfrastructure, S3Store, open_store
 from retail.replay import replay_days
 from retail.state import DynamoState, LocalState, LockedError, OwnershipError, open_state
 
@@ -57,7 +57,7 @@ def aws(monkeypatch):
 def store(request, tmp_path, aws):
     if request.param == "local":
         return LocalStore(tmp_path / "lake")
-    return open_store("s3://lake/bronze")  # bucket is created automatically
+    return open_store("s3://lake/bronze", create=True)  # stands in for Terraform
 
 
 def test_store_round_trip_and_listing(store):
@@ -76,9 +76,23 @@ def test_local_store_rejects_keys_outside_its_root(tmp_path):
 
 
 def test_s3_bucket_creation_is_idempotent(aws):
-    open_store("s3://lake")
-    open_store("s3://lake")
+    open_store("s3://lake", create=True)
+    open_store("s3://lake", create=True)
     assert [b["Name"] for b in boto3.client("s3").list_buckets()["Buckets"]] == ["lake"]
+
+
+def test_the_pipeline_never_creates_infrastructure_on_its_own(aws):
+    """Buckets and tables are Terraform's: a missing one is a clear error, not
+    something the pipeline quietly creates."""
+    with pytest.raises(MissingInfrastructure, match="make infra-up"):
+        open_store("s3://not-created")
+    with pytest.raises(MissingInfrastructure, match="make infra-up"):
+        open_state("dynamodb://not_created")
+    assert boto3.client("s3").list_buckets()["Buckets"] == []
+    assert boto3.client("dynamodb").list_tables()["TableNames"] == []
+
+    boto3.client("s3").create_bucket(Bucket="made-by-terraform")
+    assert isinstance(open_store("s3://made-by-terraform/bronze"), S3Store)
 
 
 def test_unknown_urls_are_rejected():
@@ -95,7 +109,7 @@ def test_unknown_urls_are_rejected():
 def state(request, tmp_path, aws):
     if request.param == "local":
         return LocalState(tmp_path / "state")
-    return open_state("dynamodb://etl_control")  # table is created automatically
+    return open_state("dynamodb://etl_control", create=True)  # stands in for Terraform
 
 
 WM = datetime(2026, 9, 3, 12, tzinfo=UTC)
@@ -322,7 +336,8 @@ def test_late_commit_is_missed_without_overlap_and_caught_with_it(database_url, 
 
 @pytest.mark.postgres
 def test_extraction_works_on_s3_and_dynamodb(conn, aws):
-    lake, state = open_store("s3://retail-lake"), open_state("dynamodb://etl_control")
+    lake = open_store("s3://retail-lake", create=True)
+    state = open_state("dynamodb://etl_control", create=True)
     results = extract_all(conn, state, lake, tables=["orders"], config=config())
     assert isinstance(lake, S3Store)
     manifest, df = read_run(lake, results[0].prefix)

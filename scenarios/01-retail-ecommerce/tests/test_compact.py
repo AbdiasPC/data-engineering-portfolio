@@ -138,10 +138,10 @@ def test_compaction_on_s3(raw, monkeypatch):
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     with mock_aws():
-        s3_raw = open_store("s3://retail-raw/clickstream")
+        s3_raw = open_store("s3://retail-raw/clickstream", create=True)
         for key in raw.list():
             s3_raw.put(key, raw.get(key))
-        lake = open_store("s3://retail-lake")
+        lake = open_store("s3://retail-lake", create=True)
         compact_all(s3_raw, lake)
         assert {r.status for r in compact_all(s3_raw, lake)} == {"unchanged"}
         assert read_bronze(lake).height == len(read_events(raw.root))

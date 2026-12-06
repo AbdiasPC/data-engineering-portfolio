@@ -4,10 +4,10 @@ Shared infrastructure that the scenarios run on. Each piece is defined as code, 
 
 | Piece | Purpose | Status |
 |---|---|---|
-| Local AWS emulator (Floci) | Free local stand-in for S3, Lambda, RDS, DynamoDB and more, for development and CI | Planned |
+| Local AWS emulator (Floci) | Free local stand-in for S3, DynamoDB, Glue and more, for development and CI | Done |
 | [Orchestration (Airflow on a local kind cluster)](airflow/) | Runs the pipelines on a schedule, one simulated day per run | Done |
-| Terraform modules | Reusable infrastructure for both the emulator and real AWS | Planned |
-| CI workflows | Lint, tests, DAG checks and an end-to-end Airflow-on-kind run | In progress |
+| [Terraform](terraform/) | The retail storage (lake bucket, state table, catalog) as code, applied to Floci; the AWS environment follows in the cloud step | Done (local) |
+| CI workflows | Lint, tests, DAG checks, Airflow on kind end to end, Terraform on Floci with the pipeline on emulated AWS | Done |
 
 ## Three environments
 

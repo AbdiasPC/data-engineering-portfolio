@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Download kind, kubectl and helm at pinned versions into a folder inside the
+# Download kind, kubectl, helm and terraform at pinned versions into a folder inside the
 # repository (default .tools/bin), checking each download against the checksum
 # its project publishes. Nothing is installed system-wide, and tools already
 # at the right version are skipped. Run through `make tools`.
 set -euo pipefail
 
-: "${KIND_VERSION:?}" "${KUBECTL_VERSION:?}" "${HELM_VERSION:?}"
+: "${KIND_VERSION:?}" "${KUBECTL_VERSION:?}" "${HELM_VERSION:?}" "${TERRAFORM_VERSION:?}"
 DEST=${TOOLS_BIN:-.tools/bin}
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -68,6 +68,24 @@ else
   download "$url" "$tmp/helm.tar.gz" "$url.sha256sum"
   tar -xzf "$tmp/helm.tar.gz" -C "$tmp"
   install -m 0755 "$tmp/$os-$arch/helm" "$DEST/helm"
+fi
+
+# HashiCorp publishes one checksum file per release, listing every platform
+tf_version=${TERRAFORM_VERSION#v}
+if current terraform "v$tf_version" version; then
+  echo "terraform $tf_version already installed"
+else
+  echo "Downloading terraform $tf_version ($os/$arch)"
+  zip="terraform_${tf_version}_${os}_${arch}.zip"
+  base="https://releases.hashicorp.com/terraform/$tf_version"
+  curl -fsSL --retry 3 -o "$tmp/$zip" "$base/$zip"
+  expected=$(curl -fsSL --retry 3 "$base/terraform_${tf_version}_SHA256SUMS" | awk -v f="$zip" '$2 == f {print $1}')
+  if [[ -z "$expected" || "$expected" != "$(sha256 "$tmp/$zip")" ]]; then
+    echo "Checksum mismatch for $base/$zip" >&2
+    exit 1
+  fi
+  unzip -q -o "$tmp/$zip" terraform -d "$tmp"
+  install -m 0755 "$tmp/terraform" "$DEST/terraform"
 fi
 
 echo "Tools ready in $DEST"

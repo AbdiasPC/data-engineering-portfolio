@@ -44,6 +44,27 @@ env:
     value: "0.1"
   - name: RETAIL_SCHEDULE
     value: "@hourly" # one simulated day per real hour; trigger by hand for more
+  # The lake and extraction state are folders under data/. To use Floci's S3
+  # and DynamoDB instead (after `make infra-up`), uncomment these and run
+  # `make airflow-up`: Floci joins the cluster network as "floci".
+  # - name: RETAIL_LAKE_URL
+  #   value: s3://retail-lake
+  # - name: RETAIL_STATE_URL
+  #   value: dynamodb://etl_control
+  # - name: AWS_ENDPOINT_URL
+  #   value: http://floci:4566
+  # - name: DUCKDB_S3_ENDPOINT
+  #   value: floci:4566
+  # - name: DUCKDB_S3_URL_STYLE
+  #   value: path
+  # - name: DUCKDB_S3_USE_SSL
+  #   value: "false"
+  # - name: AWS_DEFAULT_REGION
+  #   value: us-east-1
+  # - name: AWS_ACCESS_KEY_ID # Floci accepts any value
+  #   value: test
+  # - name: AWS_SECRET_ACCESS_KEY
+  #   value: test
 
 volumes:
   - name: retail-data

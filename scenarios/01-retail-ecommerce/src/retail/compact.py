@@ -39,7 +39,7 @@ from typing import Any
 
 import polars as pl
 
-from retail.lake import ObjectStore, open_store
+from retail.lake import MissingInfrastructure, ObjectStore, open_store
 
 BRONZE = "bronze/clickstream"
 REJECTS = "bronze/clickstream_rejects"
@@ -195,7 +195,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--force", action="store_true", help="rewrite every day")
     args = parser.parse_args(argv)
 
-    results = compact_all(open_store(args.raw), open_store(args.lake), args.force)
+    try:
+        raw, lake = open_store(args.raw), open_store(args.lake)
+    except MissingInfrastructure as error:
+        raise SystemExit(str(error)) from error
+    results = compact_all(raw, lake, args.force)
     if not results:
         print("No raw clickstream files found.")
     for r in results:
