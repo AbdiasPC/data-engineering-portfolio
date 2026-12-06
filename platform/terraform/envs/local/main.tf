@@ -44,11 +44,17 @@ provider "aws" {
 module "retail_data" {
   source = "../../modules/retail_data"
 
-  environment        = "local"
-  lake_bucket_name   = "retail-lake"
-  catalog_account_id = "000000000000" # Floci's default account; it has no STS to ask
-  tag_catalog        = false            # Floci doesn't keep Glue tags (no drift on every plan)
-  allow_destroy      = true           # disposable: `make infra-destroy` may empty the lake
+  environment      = "local"
+  lake_bucket_name = "retail-lake"
+
+  # Floci's default account: it has no STS to ask for one
+  catalog_account_id = "000000000000"
+
+  # Floci doesn't keep Glue tags, so they'd show as a change on every plan
+  tag_catalog = false
+
+  # Disposable: `make infra-destroy` may empty the lake
+  allow_destroy = true
 }
 
 output "lake_url" {
