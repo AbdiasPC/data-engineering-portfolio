@@ -101,5 +101,5 @@ resource "aws_glue_catalog_database" "lake" {
   catalog_id  = var.catalog_account_id
   name        = var.catalog_database_name
   description = "Retail scenario data lake, ${var.environment}"
-  tags        = local.tags
+  tags        = var.tag_catalog ? local.tags : {}
 }

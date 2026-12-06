@@ -47,6 +47,7 @@ module "retail_data" {
   environment        = "local"
   lake_bucket_name   = "retail-lake"
   catalog_account_id = "000000000000" # Floci's default account; it has no STS to ask
+  tag_catalog        = false            # Floci doesn't keep Glue tags (no drift on every plan)
   allow_destroy      = true           # disposable: `make infra-destroy` may empty the lake
 }
 

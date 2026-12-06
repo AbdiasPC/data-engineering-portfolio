@@ -31,6 +31,12 @@ variable "catalog_account_id" {
   default     = null
 }
 
+variable "tag_catalog" {
+  description = "Tag the Glue catalog database. Off on Floci, which accepts Glue tags but doesn't keep them, so every plan would show them as a change."
+  type        = bool
+  default     = true
+}
+
 variable "noncurrent_version_days" {
   description = "Days to keep overwritten or deleted object versions in the lake before they expire."
   type        = number
