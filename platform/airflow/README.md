@@ -19,7 +19,7 @@ Every task can be retried safely: a replay day is applied once, all or nothing; 
 
 ## Run it
 
-You only need Docker Desktop, running. `make setup` also downloads kind, kubectl and Helm into the repository's `.tools/bin` folder: pinned versions, each checked against its project's published checksum, and nothing installed system-wide. (`make tools` does just that step, and `make cluster-up` runs it if needed.) The Makefile uses those copies, so whatever versions you have elsewhere don't matter. To use them in your own terminal: `export PATH="$PWD/.tools/bin:$PATH"`.
+You only need Docker Desktop, running. `make setup` also downloads kind, kubectl and Helm into the repository's `.tools/bin` folder: pinned versions, each checked against its project's published checksum, and nothing installed system-wide. (`make tools` does just that step, and `make cluster-up` runs it if needed.) The Makefile calls those copies by their full path, so whatever versions you have elsewhere don't matter. To use them in your own terminal: `export PATH="$PWD/.tools/bin:$PATH"`.
 
 Start from a store with data, as for the `make` pipeline (`make db-up`, then `make backfill`). Then:
 
