@@ -153,6 +153,8 @@ activemq-data/
 .env
 .envrc
 .venv
+.venv-airflow/
+.tools/
 env/
 venv/
 ENV/

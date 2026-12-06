@@ -18,7 +18,19 @@
 )
 {%- endmacro %}
 
+{#
+  The clickstream can legitimately be empty: a fresh lake, or days with no web
+  traffic (an outage, a quiet test fixture). Then an empty table with the
+  bronze schema is returned instead of failing on "no files found".
+#}
 {% macro bronze_clickstream() -%}
+{%- set manifests = var("lake_path") ~ "/bronze/clickstream/*/_manifest.json" -%}
+{%- set has_days = true -%}
+{%- if execute -%}
+    {%- set found = run_query("select count(*) from glob('" ~ manifests ~ "')") -%}
+    {%- set has_days = found.columns[0].values()[0] > 0 -%}
+{%- endif -%}
+{%- if has_days %}
 (
     select data.* exclude (filename)
     from read_parquet(
@@ -28,9 +40,23 @@
     ) as data
     where regexp_extract(data.filename, '[^/]+$') in (
         select unnest(files)
-        from read_json_auto('{{ var("lake_path") }}/bronze/clickstream/*/_manifest.json')
+        from read_json_auto('{{ manifests }}')
     )
 )
+{%- else %}
+(
+    select
+        null::varchar as event_id, null::varchar as event_type, null::timestamp as event_ts,
+        null::varchar as session_id, null::varchar as anonymous_id,
+        null::varchar as customer_unique_id, null::varchar as product_id,
+        null::varchar as order_id, null::varchar as page, null::varchar as device,
+        null::varchar as utm_source, null::varchar as utm_medium,
+        null::bigint as schema_version, null::varchar as app_version,
+        null::varchar as _source_file, null::date as _arrival_dt,
+        null::varchar as _run_id, null::timestamptz as _compacted_at
+    where false
+)
+{%- endif %}
 {%- endmacro %}
 
 {# Keep the latest version of each row: newest source change, then newest extraction. #}

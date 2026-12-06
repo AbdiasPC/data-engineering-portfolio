@@ -1,0 +1,11 @@
+# Keep the image build context small: never send data, environments or caches.
+data/
+.git/
+.venv*/
+**/__pycache__/
+**/.pytest_cache/
+.ruff_cache/
+scenarios/*/dbt/target/
+scenarios/*/dbt/logs/
+*.duckdb
+*.duckdb.wal

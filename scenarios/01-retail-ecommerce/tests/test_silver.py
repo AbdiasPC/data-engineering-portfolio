@@ -101,6 +101,7 @@ def built(tmp_path_factory):
         }
         conn.execute("DROP SCHEMA IF EXISTS shop CASCADE")
     compact_all(LocalStore(root / "raw"), lake)
+    store["lake"] = root / "lake"
 
     warehouse = root / "warehouse" / "retail.duckdb"
     warehouse.parent.mkdir()
@@ -304,6 +305,29 @@ GOLD_MODELS = {
     "fact_order_items", "fact_order_fulfillment", "fact_sessions",
     "agg_daily_sales", "agg_funnel_daily",
 }  # fmt: skip
+
+
+@pytest.mark.postgres
+def test_silver_builds_before_any_web_traffic(built, tmp_path):
+    """A lake with store data but no clickstream day yet (a fresh pipeline, an
+    outage) builds an empty events table instead of failing."""
+    import shutil
+
+    _, store, _ = built
+    lake = tmp_path / "lake"
+    shutil.copytree(store["lake"] / "bronze" / "rds", lake / "bronze" / "rds")
+    warehouse = tmp_path / "empty.duckdb"
+    env = {
+        "LAKE_PATH": str(lake),
+        "WAREHOUSE_PATH": str(warehouse),
+        "DBT_TARGET_PATH": str(tmp_path / "target"),
+        "DBT_LOG_PATH": str(tmp_path / "logs"),
+        "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+    }
+    dbt(["run", "--select", "silver_clickstream_events", "silver_sessions"], env)
+    with duckdb.connect(str(warehouse)) as con:  # same settings as dbt, which keeps it open
+        assert rows(con, "SELECT count(*) FROM silver.silver_clickstream_events") == [(0,)]
+        assert rows(con, "SELECT count(*) FROM silver.silver_sessions") == [(0,)]
 
 
 def test_dbt_project_parses_without_a_lake(tmp_path):

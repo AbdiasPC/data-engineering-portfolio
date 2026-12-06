@@ -1,0 +1,92 @@
+name: Airflow on kind
+
+# End-to-end check of the local platform, with the same make targets used on a
+# laptop: create the kind cluster, build and deploy Airflow, run one simulated
+# day of the retail pipeline, and check the warehouse it builds.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - platform/airflow/**
+      - scenarios/01-retail-ecommerce/**
+      - simulator/**
+      - Makefile
+      - pyproject.toml
+      - .dockerignore
+      - .github/workflows/airflow-kind.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airflow-kind-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    name: Run the retail DAG on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the pipeline
+        run: pip install -e .
+
+      # kind, kubectl and helm come from `make tools`, as on a laptop
+      - name: Download kind, kubectl and helm
+        run: make tools
+
+      - name: Start the store database and load test data
+        run: |
+          make db-up
+          until docker exec retail-db pg_isready -U postgres -h localhost; do sleep 1; done
+          sleep 2
+          python -c "
+          import sys; from pathlib import Path
+          sys.path.insert(0, 'scenarios/01-retail-ecommerce/tests')
+          from olist_fixture import write_fixture
+          write_fixture(Path('data/olist'))"
+          make backfill BIN="$(dirname "$(which python)")" REPLAY_DAYS=3
+          # Airflow runs as its own user inside the cluster: let it write to data/
+          chmod -R a+rwX data
+
+      - name: Create the cluster
+        run: make cluster-up
+
+      - name: Build and deploy Airflow
+        run: make airflow-up
+
+      - name: Run one simulated day
+        run: |
+          make airflow-trigger
+          make airflow-wait
+
+      - name: Check the warehouse
+        run: |
+          python - <<'PY'
+          import duckdb
+          con = duckdb.connect("data/warehouse/retail.duckdb", read_only=True)
+          orders = con.execute("SELECT count(*) FROM gold.fact_order_fulfillment").fetchone()[0]
+          print(f"gold.fact_order_fulfillment: {orders} orders")
+          assert orders > 0
+          PY
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          export PATH="$PWD/.tools/bin:$PATH"
+          kubectl get pods --all-namespaces
+          kubectl describe pods --namespace airflow | tail -n 200
+          pod=$(kubectl get pod --namespace airflow -l component=scheduler -o name | head -1)
+          kubectl logs --namespace airflow "$pod" -c scheduler --tail=200 || true
+          kubectl exec --namespace airflow "$pod" -c scheduler -- \
+            sh -c 'for f in $(find /opt/airflow/logs -name "*.log" | sort); do echo "== $f"; tail -n 60 "$f"; done' || true
