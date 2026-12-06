@@ -80,3 +80,26 @@ def test_the_cluster_shares_the_data_folder():
     mounts = cluster["nodes"][0]["extraMounts"]
     values = yaml.safe_load((AIRFLOW_DIR / "values.yaml").read_text())
     assert mounts[0]["containerPath"] == values["volumes"][0]["hostPath"]["path"]
+
+
+def test_the_lake_and_state_default_to_folders(dag):
+    assert "--lake file:///opt/retail/data/lake" in dag.get_task("extract_store").bash_command
+    assert "--state file:///opt/retail/data/state" in dag.get_task("extract_store").bash_command
+    env = dag.get_task("build_warehouse").env
+    assert env["DBT_TARGET"] == "local"
+    assert env["LAKE_PATH"] == "/opt/retail/data/lake"
+
+
+def test_the_same_dag_runs_on_s3(monkeypatch):
+    """With RETAIL_LAKE_URL and RETAIL_STATE_URL set (Floci or AWS), every task
+    points at S3 and DynamoDB, and dbt switches to its s3 target."""
+    monkeypatch.setenv("RETAIL_LAKE_URL", "s3://retail-lake")
+    monkeypatch.setenv("RETAIL_STATE_URL", "dynamodb://etl_control")
+    bag = DagBag(dag_folder=str(AIRFLOW_DIR / "dags"), include_examples=False)
+    dag = bag.dags["retail_daily"]
+    assert "--lake s3://retail-lake --state dynamodb://etl_control" in (
+        dag.get_task("extract_store").bash_command
+    )
+    assert "--lake s3://retail-lake" in dag.get_task("compact_clickstream").bash_command
+    env = dag.get_task("build_warehouse").env
+    assert env["DBT_TARGET"] == "s3" and env["LAKE_PATH"] == "s3://retail-lake"

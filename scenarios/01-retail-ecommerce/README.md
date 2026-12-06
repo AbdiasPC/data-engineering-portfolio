@@ -33,7 +33,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Silver layer (`dbt/models/silver`) | dbt on DuckDB: latest version of every store row, deduplicated events, sessions | Done |
 | Gold layer (`dbt/models/gold`) | Star schema: facts, dimensions, SCD2 products, delivery snapshot, daily aggregates for BI | Done |
 | Orchestration ([`platform/airflow`](../../platform/airflow/)) | Airflow on a local kind cluster runs the daily pipeline, one simulated day per run | Done |
-| Local AWS (Floci) and Terraform | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform | Next |
+| Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
+| BI prototype | Local dashboards on the gold layer | Next |
 
 ## Run it locally
 
@@ -110,14 +111,15 @@ Because of the lag, rows written in the last 30 seconds wait for the next run: r
 
 The opposite can happen too: an extraction right after a replay may reread every row the replay touched in its last 10 minutes, because of the overlap. That's expected: silver keeps one version per key.
 
-**Local or AWS, nothing to create by hand.** By default the lake and state are local folders. To use the Floci AWS emulator instead:
+**Local or AWS, nothing to create by hand.** By default the lake and state are local folders. To use S3 and DynamoDB on Floci, the local AWS emulator, instead:
 
 ```bash
-make floci-up
-make extract FLOCI=1 LAKE_URL=s3://retail-lake STATE_URL=dynamodb://etl_control
+make infra-up             # Floci + Terraform: lake bucket, state table, catalog
+make ingest FLOCI=1       # extraction and compaction write to emulated S3 and DynamoDB
+make transform FLOCI=1    # dbt reads the lake straight from S3
 ```
 
-The bucket and the state table are created automatically on first use. On real AWS they'll come from Terraform, with short-lived credentials and no access keys.
+Terraform creates the bucket and the table ([`platform/terraform`](../../platform/terraform/)); the pipeline never does. If they're missing, it stops and says to run `make infra-up`. On real AWS the same Terraform module builds them, and the pipeline runs with short-lived credentials and no access keys.
 
 ### Clickstream compaction
 

@@ -39,6 +39,12 @@ DBT_DIR = os.environ.get("RETAIL_DBT_DIR", "/opt/retail/dbt")
 SCALE = os.environ.get("RETAIL_CLICKSTREAM_SCALE", "0.1")
 LAG_SECONDS = int(os.environ.get("RETAIL_LAG_SECONDS", "30"))  # = lag_seconds in tables.toml
 SCHEDULE = os.environ.get("RETAIL_SCHEDULE", "@hourly")  # one simulated day per hour
+# The lake and the extraction state: folders by default, or S3 and DynamoDB
+# (Floci now, AWS later) when these are set, e.g. s3://retail-lake and
+# dynamodb://etl_control. Terraform creates those; the DAG only uses them.
+LAKE_URL = os.environ.get("RETAIL_LAKE_URL", f"file://{DATA}/lake")
+STATE_URL = os.environ.get("RETAIL_STATE_URL", f"file://{DATA}/state")
+ON_S3 = LAKE_URL.startswith("s3://")
 
 # The connection string is read by the shell at run time, never rendered into
 # the task's command, so the password doesn't show up in the Airflow UI.
@@ -75,15 +81,14 @@ with DAG(
         task_id="extract_store",
         bash_command=(
             f"{BIN}/python -m retail.extract --database-url {DB}"
-            f" --lake file://{DATA}/lake --state file://{DATA}/state"
+            f" --lake {LAKE_URL} --state {STATE_URL}"
         ),
     )
 
     compact_clickstream = BashOperator(
         task_id="compact_clickstream",
         bash_command=(
-            f"{BIN}/python -m retail.compact"
-            f" --raw file://{DATA}/raw/clickstream --lake file://{DATA}/lake"
+            f"{BIN}/python -m retail.compact --raw file://{DATA}/raw/clickstream --lake {LAKE_URL}"
         ),
     )
 
@@ -94,7 +99,8 @@ with DAG(
             f"{BIN}/dbt build --project-dir {DBT_DIR} --profiles-dir {DBT_DIR}"
         ),
         env={
-            "LAKE_PATH": f"{DATA}/lake",
+            "DBT_TARGET": "s3" if ON_S3 else "local",
+            "LAKE_PATH": LAKE_URL if ON_S3 else LAKE_URL.removeprefix("file://"),
             "WAREHOUSE_PATH": f"{DATA}/warehouse/retail.duckdb",
             # dbt writes its build artifacts here, not into the (read-only) project folder
             "DBT_TARGET_PATH": "/tmp/dbt/target",
