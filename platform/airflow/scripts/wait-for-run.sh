@@ -5,12 +5,13 @@
 set -euo pipefail
 
 NAMESPACE=${AIRFLOW_NS:-airflow}
+KUBECTL=${KUBECTL:-kubectl}
 TIMEOUT=${TIMEOUT:-900}
 deadline=$((SECONDS + TIMEOUT))
 
-pod=$(kubectl get pod --namespace "$NAMESPACE" -l component=scheduler -o name | head -1)
+pod=$("$KUBECTL" get pod --namespace "$NAMESPACE" -l component=scheduler -o name | head -1)
 runs() {
-  kubectl exec --namespace "$NAMESPACE" "$pod" -c scheduler -- \
+  "$KUBECTL" exec --namespace "$NAMESPACE" "$pod" -c scheduler -- \
     airflow dags list-runs retail_daily --state "$1" -o plain 2>/dev/null | grep -c retail_daily || true
 }
 

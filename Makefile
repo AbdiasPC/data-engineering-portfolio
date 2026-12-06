@@ -36,7 +36,11 @@ KIND_VERSION ?= v0.33.0
 KUBECTL_VERSION ?= v1.37.0
 HELM_VERSION ?= v4.3.2
 TOOLS_BIN := $(CURDIR)/.tools/bin
-export PATH := $(TOOLS_BIN):$(PATH)
+# Called by full path: macOS ships make 3.81, which runs simple commands with
+# its original PATH and would miss tools added to it here.
+KIND := $(TOOLS_BIN)/kind
+KUBECTL := $(TOOLS_BIN)/kubectl
+HELM := $(TOOLS_BIN)/helm
 AIRFLOW_VERSION ?= 3.2.2
 AIRFLOW_CHART_VERSION ?= 1.22.0
 AIRFLOW_NS ?= airflow
@@ -128,42 +132,42 @@ platform-check: tools ## Check that Docker is installed and running (kind, kubec
 
 cluster-up: platform-check ## Create the local kind cluster, sharing data/ with it
 	mkdir -p data
-	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) && echo "Cluster $(CLUSTER) already exists." || \
-		sed "s|\$${DATA_DIR}|$(CURDIR)/data|" platform/airflow/kind-cluster.yaml | kind create cluster --config -
+	@$(KIND) get clusters 2>/dev/null | grep -qx $(CLUSTER) && echo "Cluster $(CLUSTER) already exists." || \
+		sed "s|\$${DATA_DIR}|$(CURDIR)/data|" platform/airflow/kind-cluster.yaml | $(KIND) create cluster --config -
 
 cluster-down: ## Delete the kind cluster (your data/ folder is kept)
-	kind delete cluster --name $(CLUSTER)
+	$(KIND) delete cluster --name $(CLUSTER)
 
-airflow-image: ## Build the Airflow image with the pipeline code and load it into the cluster
+airflow-image: tools ## Build the Airflow image with the pipeline code and load it into the cluster
 	docker build -f platform/airflow/Dockerfile --build-arg AIRFLOW_VERSION=$(AIRFLOW_VERSION) -t $(AIRFLOW_IMAGE) .
-	kind load docker-image $(AIRFLOW_IMAGE) --name $(CLUSTER)
+	$(KIND) load docker-image $(AIRFLOW_IMAGE) --name $(CLUSTER)
 
 airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with the current code
 	@docker network connect kind retail-db 2>/dev/null || true  # the store, reachable as retail-db
 	@# finished setup jobs can't be changed: remove them so this deploy runs them again
-	@kubectl delete job --namespace $(AIRFLOW_NS) --ignore-not-found \
+	@$(KUBECTL) delete job --namespace $(AIRFLOW_NS) --ignore-not-found \
 		airflow-run-airflow-migrations airflow-create-user >/dev/null 2>&1 || true
-	helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
-	helm upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
+	$(HELM) repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
+	$(HELM) upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
 		--namespace $(AIRFLOW_NS) --create-namespace -f platform/airflow/values.yaml \
 		--set-string images.airflow.tag=$(lastword $(subst :, ,$(AIRFLOW_IMAGE))) \
 		--wait --timeout 15m
 	@echo "Airflow is up. Run 'make airflow-ui' and open http://localhost:8080 (admin / admin)."
 
 airflow-down: ## Remove Airflow from the cluster (the cluster and data/ are kept)
-	helm uninstall airflow --namespace $(AIRFLOW_NS)
+	$(HELM) uninstall airflow --namespace $(AIRFLOW_NS)
 
 airflow-ui: ## Open the Airflow UI on http://localhost:8080 (keeps running; Ctrl+C to stop)
-	kubectl port-forward svc/airflow-api-server 8080:8080 --namespace $(AIRFLOW_NS)
+	$(KUBECTL) port-forward svc/airflow-api-server 8080:8080 --namespace $(AIRFLOW_NS)
 
 airflow-wait: ## Wait until retail_daily finishes a run (fails if a run fails)
-	AIRFLOW_NS=$(AIRFLOW_NS) platform/airflow/scripts/wait-for-run.sh
+	KUBECTL=$(KUBECTL) AIRFLOW_NS=$(AIRFLOW_NS) platform/airflow/scripts/wait-for-run.sh
 
 airflow-trigger: ## Run the retail pipeline for the next simulated day now
-	@pod=$$(kubectl get pod --namespace $(AIRFLOW_NS) -l component=scheduler -o name | head -1); \
+	@pod=$$($(KUBECTL) get pod --namespace $(AIRFLOW_NS) -l component=scheduler -o name | head -1); \
 	for i in $$(seq 1 24); do \
-		kubectl exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- \
+		$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- \
 			airflow dags unpause retail_daily >/dev/null 2>&1 && break; \
 		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
 	done; \
-	kubectl exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- airflow dags trigger retail_daily
+	$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- airflow dags trigger retail_daily
