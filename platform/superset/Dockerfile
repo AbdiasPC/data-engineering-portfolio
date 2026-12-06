@@ -1,8 +1,10 @@
 # Superset for the local BI prototype: the official image plus the DuckDB
 # driver, our settings, and the scripts that import and check the dashboards.
 # Built by `make bi-up`, from the repository root.
+# The -py312 variant: DuckDB 2 needs Python 3.11+, and the plain tag ships
+# Python 3.10. 3.12 matches the pipeline's Python.
 ARG SUPERSET_VERSION=6.1.0
-FROM apache/superset:${SUPERSET_VERSION}
+FROM apache/superset:${SUPERSET_VERSION}-py312
 
 # DuckDB must be at least the version that wrote the warehouse: an older DuckDB
 # can't open a newer file. The Makefile passes the pipeline's version.
