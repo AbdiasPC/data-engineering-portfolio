@@ -26,10 +26,17 @@ FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_
 	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1,)
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
-.PHONY: test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
+.PHONY: tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
 
 # Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
 CLUSTER ?= data-platform
+# kind, kubectl and helm are downloaded into the repository by `make tools`, at
+# these versions, and every target uses those copies first
+KIND_VERSION ?= v0.33.0
+KUBECTL_VERSION ?= v1.37.0
+HELM_VERSION ?= v4.3.2
+TOOLS_BIN := $(CURDIR)/.tools/bin
+export PATH := $(TOOLS_BIN):$(PATH)
 AIRFLOW_VERSION ?= 3.2.2
 AIRFLOW_CHART_VERSION ?= 1.22.0
 AIRFLOW_NS ?= airflow
@@ -37,7 +44,7 @@ AIRFLOW_NS ?= airflow
 AIRFLOW_IMAGE := retail-airflow:local-$(shell date +%Y%m%d%H%M%S)
 AIRFLOW_VENV := .venv-airflow
 
-setup: ## Create .venv with the Python version in .python-version and install dev tools
+setup: ## Create .venv (Python version in .python-version) and download kind, kubectl and helm
 	@command -v $(UV) >/dev/null 2>&1 || { \
 		echo "uv is not installed. On macOS: brew install uv"; \
 		echo "Other systems: https://docs.astral.sh/uv/getting-started/installation/"; \
@@ -45,6 +52,7 @@ setup: ## Create .venv with the Python version in .python-version and install de
 	rm -rf $(VENV)
 	$(UV) venv $(VENV)
 	$(UV) pip install --python $(BIN)/python -e ".[dev]"
+	@$(MAKE) --no-print-directory tools
 
 lint: ## Check code style
 	$(BIN)/ruff check .
@@ -109,10 +117,12 @@ test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned wit
 		--constraint https://raw.githubusercontent.com/apache/airflow/constraints-$(AIRFLOW_VERSION)/constraints-3.12.txt
 	$(AIRFLOW_VENV)/bin/pytest -q platform/airflow/tests
 
-platform-check: ## Check that Docker, kind, kubectl and helm are installed and Docker is running
-	@for tool in docker kind kubectl helm; do \
-		command -v $$tool >/dev/null || { echo "Missing $$tool. On macOS: brew install $$tool"; exit 1; }; \
-	done
+tools: ## Download kind, kubectl and helm (pinned versions, checksums verified) into .tools/bin
+	@KIND_VERSION=$(KIND_VERSION) KUBECTL_VERSION=$(KUBECTL_VERSION) HELM_VERSION=$(HELM_VERSION) \
+		TOOLS_BIN=$(TOOLS_BIN) platform/scripts/install-tools.sh
+
+platform-check: tools ## Check that Docker is installed and running (kind, kubectl and helm come from make tools)
+	@command -v docker >/dev/null || { echo "Docker isn't installed: get Docker Desktop from https://www.docker.com/products/docker-desktop/"; exit 1; }
 	@docker info >/dev/null 2>&1 || { echo "Docker isn't running: start Docker Desktop"; exit 1; }
 	@echo "Docker, kind, kubectl and helm are ready."
 
@@ -145,6 +155,9 @@ airflow-down: ## Remove Airflow from the cluster (the cluster and data/ are kept
 
 airflow-ui: ## Open the Airflow UI on http://localhost:8080 (keeps running; Ctrl+C to stop)
 	kubectl port-forward svc/airflow-api-server 8080:8080 --namespace $(AIRFLOW_NS)
+
+airflow-wait: ## Wait until retail_daily finishes a run (fails if a run fails)
+	AIRFLOW_NS=$(AIRFLOW_NS) platform/airflow/scripts/wait-for-run.sh
 
 airflow-trigger: ## Run the retail pipeline for the next simulated day now
 	@pod=$$(kubectl get pod --namespace $(AIRFLOW_NS) -l component=scheduler -o name | head -1); \

@@ -19,7 +19,7 @@ Every task can be retried safely: a replay day is applied once, all or nothing; 
 
 ## Run it
 
-You need Docker Desktop (running), plus kind, kubectl and Helm. On macOS: `brew install kind kubectl helm`.
+You only need Docker Desktop, running. `make setup` also downloads kind, kubectl and Helm into the repository's `.tools/bin` folder: pinned versions, each checked against its project's published checksum, and nothing installed system-wide. (`make tools` does just that step, and `make cluster-up` runs it if needed.) The Makefile uses those copies, so whatever versions you have elsewhere don't matter. To use them in your own terminal: `export PATH="$PWD/.tools/bin:$PATH"`.
 
 Start from a store with data, as for the `make` pipeline (`make db-up`, then `make backfill`). Then:
 
@@ -44,12 +44,13 @@ To stop: `make airflow-down` removes Airflow, `make cluster-down` removes the cl
 ## Checks
 
 - `make test-dags` checks the DAG in its own virtualenv: task order, the skip on a finished replay, the wait covering the extraction lag, no database password in any command, and that the deployment files set what the DAG reads.
-- CI runs the whole thing on GitHub's runners (`.github/workflows/airflow-kind.yml`): it creates the cluster with these same `make` targets, runs one simulated day on test data and checks the warehouse.
+- CI runs the whole thing on GitHub's runners (`.github/workflows/airflow-kind.yml`): it downloads the tools and creates the cluster with these same `make` targets, runs one simulated day on test data and checks the warehouse.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
+| `make tools` fails with a checksum mismatch | The download was corrupted or blocked by a network filter. Run `make tools` again; it never keeps a file that fails the check. |
 | `make airflow-up` times out | Check `kubectl get pods -n airflow`. Pods in `ErrImageNeverPull` mean the image wasn't loaded: run `make airflow-up` again. Give Docker Desktop at least 6 GB of memory. |
 | `replay_day` or `extract_store` can't connect to the database | The store container must be running and named `retail-db` (`make db-up`). `make airflow-up` connects it to the cluster's network. If you recreated it, run `make airflow-up` again. |
 | `Permission denied` under `/opt/retail/data` | Airflow runs as user 50000 in the pods. Give it write access to `data/`: `chmod -R a+rwX data`. |

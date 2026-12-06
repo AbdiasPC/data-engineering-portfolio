@@ -41,11 +41,9 @@ jobs:
       - name: Install the pipeline
         run: pip install -e .
 
-      - uses: helm/kind-action@v1.15.2
-        with:
-          install_only: true
-
-      - uses: azure/setup-helm@v5
+      # kind, kubectl and helm come from `make tools`, as on a laptop
+      - name: Download kind, kubectl and helm
+        run: make tools
 
       - name: Start the store database and load test data
         run: |
@@ -70,7 +68,7 @@ jobs:
       - name: Run one simulated day
         run: |
           make airflow-trigger
-          platform/airflow/scripts/wait-for-run.sh
+          make airflow-wait
 
       - name: Check the warehouse
         run: |
@@ -85,6 +83,7 @@ jobs:
       - name: Diagnostics
         if: failure()
         run: |
+          export PATH="$PWD/.tools/bin:$PATH"
           kubectl get pods --all-namespaces
           kubectl describe pods --namespace airflow | tail -n 200
           pod=$(kubectl get pod --namespace airflow -l component=scheduler -o name | head -1)
