@@ -25,6 +25,12 @@ variable "catalog_database_name" {
   default     = "retail_lake"
 }
 
+variable "catalog_account_id" {
+  description = "Account that owns the Glue catalog. Leave null on AWS (your account); set it where the provider can't look the account up, such as Floci."
+  type        = string
+  default     = null
+}
+
 variable "noncurrent_version_days" {
   description = "Days to keep overwritten or deleted object versions in the lake before they expire."
   type        = number

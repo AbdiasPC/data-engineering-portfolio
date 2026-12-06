@@ -44,9 +44,10 @@ provider "aws" {
 module "retail_data" {
   source = "../../modules/retail_data"
 
-  environment      = "local"
-  lake_bucket_name = "retail-lake"
-  allow_destroy    = true # disposable: `make infra-destroy` may empty the lake
+  environment        = "local"
+  lake_bucket_name   = "retail-lake"
+  catalog_account_id = "000000000000" # Floci's default account; it has no STS to ask
+  allow_destroy      = true           # disposable: `make infra-destroy` may empty the lake
 }
 
 output "lake_url" {
