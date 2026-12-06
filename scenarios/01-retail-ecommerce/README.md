@@ -34,7 +34,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Gold layer (`dbt/models/gold`) | Star schema: facts, dimensions, SCD2 products, delivery snapshot, daily aggregates for BI | Done |
 | Orchestration ([`platform/airflow`](../../platform/airflow/)) | Airflow on a local kind cluster runs the daily pipeline, one simulated day per run | Done |
 | Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
-| BI prototype | Local dashboards on the gold layer | Next |
+| BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
+| Cloud window | Athena, Redshift and QuickSight on real AWS, built by the same Terraform | Next |
 
 ## Run it locally
 

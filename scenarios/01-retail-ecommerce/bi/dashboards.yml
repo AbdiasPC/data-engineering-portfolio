@@ -1,0 +1,316 @@
+# The retail dashboards, written as a short spec. `make bi-up` turns this file
+# and measures.yml into a Superset import bundle; the same spec is the blueprint
+# for rebuilding the dashboards in QuickSight.
+#
+# Chart types: kpi (one number), line (trend over time), bar (by category),
+# table. Every metric is a measure name from measures.yml, and a chart only
+# uses measures from its own dataset. Each row is 12 units wide, split evenly
+# unless a chart sets `width`. Bars can be `horizontal` (long labels); rate
+# charts can set `y_max: 1` to keep the axis at 100%. `filters` are row
+# conditions (SQL WHERE); `having` are conditions on each group's totals.
+
+charts:
+  # --- Sales ------------------------------------------------------------------
+  sales_gmv:
+    title: GMV
+    type: kpi
+    dataset: sales_daily
+    metric: gmv
+  sales_net_revenue:
+    title: Net revenue
+    type: kpi
+    dataset: sales_daily
+    metric: net_revenue
+  sales_orders:
+    title: Orders
+    type: kpi
+    dataset: orders
+    metric: orders
+  sales_aov:
+    title: Average order value
+    type: kpi
+    dataset: orders
+    metric: avg_order_value
+  sales_trend:
+    title: GMV and net revenue by week
+    type: line
+    dataset: sales_daily
+    metrics: [gmv, net_revenue]
+    time_grain: P1W
+  sales_by_category:
+    title: Top 10 categories by GMV
+    type: bar
+    dataset: sales_daily
+    metrics: [gmv]
+    x: category
+    horizontal: true
+    limit: 10
+  sales_by_region:
+    title: GMV by customer region
+    type: bar
+    dataset: sales_daily
+    metrics: [gmv]
+    x: customer_region
+  sales_category_table:
+    title: Categories
+    type: table
+    dataset: sales_daily
+    groupby: [category]
+    metrics: [gmv, net_revenue, items_sold, freight_share, voucher_spend]
+    limit: 25
+
+  # --- Delivery -------------------------------------------------------------------
+  delivery_on_time:
+    title: Delivered on time
+    type: kpi
+    dataset: orders
+    metric: on_time_rate
+  delivery_days:
+    title: Days to deliver (average)
+    type: kpi
+    dataset: orders
+    metric: avg_days_to_deliver
+  delivery_vs_estimate:
+    title: Days vs. promised date
+    type: kpi
+    dataset: orders
+    metric: avg_days_vs_estimate
+  delivery_seller_share:
+    title: Late deliveries caused by sellers
+    type: kpi
+    dataset: orders
+    metric: seller_share_of_late
+  delivery_trend:
+    title: On-time rate by week
+    type: line
+    dataset: orders
+    metrics: [on_time_rate]
+    time_grain: P1W
+    y_max: 1
+  delivery_late_cause:
+    title: Late deliveries by cause and customer region
+    type: bar
+    dataset: orders
+    metrics: [late_orders]
+    x: customer_region
+    groupby: [delivery_outcome]
+    stacked: true
+    filters: ["late_flag = 1"]
+  delivery_by_distance:
+    title: On-time rate by seller-to-customer distance
+    type: bar
+    dataset: orders
+    metrics: [on_time_rate]
+    x: distance_band
+    sort_by_x: true
+    horizontal: true
+  delivery_review:
+    title: Review score, on time vs. late
+    type: table
+    dataset: orders
+    groupby: [delivery_outcome]
+    metrics: [orders, avg_review_score, avg_seller_handling_days, avg_carrier_transit_days]
+    filters: ["delivered_flag = 1"]
+
+  # --- Vouchers ---------------------------------------------------------------------
+  voucher_spend_kpi:
+    title: Voucher spend
+    type: kpi
+    dataset: orders
+    metric: order_voucher_spend
+  voucher_rate_kpi:
+    title: Orders using a voucher
+    type: kpi
+    dataset: orders
+    metric: voucher_order_rate
+  voucher_share_kpi:
+    title: Voucher share of payments
+    type: kpi
+    dataset: orders
+    metric: voucher_share_of_payment
+  voucher_by_experience:
+    title: Voucher use by the customer's previous experience
+    type: bar
+    dataset: orders
+    metrics: [voucher_order_rate]
+    x: previous_experience
+    sort_by_x: true
+    horizontal: true
+  voucher_by_category:
+    title: Voucher spend by category (top 10)
+    type: bar
+    dataset: sales_daily
+    metrics: [voucher_spend]
+    x: category
+    horizontal: true
+    limit: 10
+  voucher_trend:
+    title: Voucher spend by week
+    type: line
+    dataset: orders
+    metrics: [order_voucher_spend]
+    time_grain: P1W
+
+  # --- Website funnel -----------------------------------------------------------------
+  funnel_sessions:
+    title: Sessions
+    type: kpi
+    dataset: funnel_daily
+    metric: sessions
+  funnel_conversion:
+    title: Conversion rate
+    type: kpi
+    dataset: funnel_daily
+    metric: conversion_rate
+  funnel_by_channel:
+    title: Conversion rate by channel
+    type: bar
+    dataset: funnel_daily
+    metrics: [conversion_rate]
+    x: channel_group
+    horizontal: true
+  funnel_by_device:
+    title: Conversion rate by device
+    type: bar
+    dataset: funnel_daily
+    metrics: [conversion_rate]
+    x: device
+  funnel_steps:
+    title: Funnel steps by channel
+    type: table
+    dataset: funnel_daily
+    groupby: [channel_group]
+    metrics: [sessions, product_view_rate, cart_rate, checkout_rate, conversion_rate]
+
+  # --- Customers ------------------------------------------------------------------------
+  customers_kpi:
+    title: Customers
+    type: kpi
+    dataset: customers
+    metric: customers
+  customers_repeat:
+    title: Repeat customers
+    type: kpi
+    dataset: customers
+    metric: repeat_rate
+  customers_orders:
+    title: Orders per customer
+    type: kpi
+    dataset: customers
+    metric: orders_per_customer
+  customers_by_region:
+    title: Customers by region
+    type: bar
+    dataset: customers
+    metrics: [customers]
+    x: region
+  customers_cohorts:
+    title: Repeat rate by first-order month (months with 100+ new customers)
+    type: line
+    dataset: customers
+    metrics: [repeat_rate]
+    time_grain: P1M
+    having: ["SUM(customer_flag) >= 100"]  # tiny early months would swing to 100%
+  customers_cohort_table:
+    title: First-order months
+    type: table
+    dataset: customers
+    groupby: [first_order_month]
+    metrics: [customers, repeat_rate, orders_per_customer]
+    limit: 36
+
+dashboards:
+  - key: sales
+    title: "Retail: sales"
+    filters:
+      - {name: Date, type: time}
+      - {name: Customer region, type: select, dataset: sales_daily, column: customer_region}
+    rows:
+      - charts: [sales_gmv, sales_net_revenue, sales_orders, sales_aov]
+        height: 22
+      - markdown: >-
+          **GMV** counts every order placed, before cancellations and without freight (demand).
+          **Net revenue** adds freight and drops canceled orders (what the business keeps).
+          Orders and average order value come from the order table, so an order with items in
+          two categories counts once.
+        height: 12
+      - charts: [sales_trend]
+        height: 50
+      - charts: [sales_by_category, sales_by_region]
+        height: 55
+      - charts: [sales_category_table]
+        height: 60
+
+  - key: delivery
+    title: "Retail: delivery performance"
+    filters:
+      - {name: Date, type: time}
+      - {name: Customer region, type: select, dataset: orders, column: customer_region}
+    rows:
+      - charts: [delivery_on_time, delivery_days, delivery_vs_estimate, delivery_seller_share]
+        height: 22
+      - markdown: >-
+          A late delivery is the **seller's** when the order reached the carrier after the
+          seller's shipping deadline, otherwise the **carrier's**. Negative days vs. promised
+          date mean early.
+        height: 12
+      - charts: [delivery_trend]
+        height: 45
+      - charts: [delivery_late_cause, delivery_by_distance]
+        height: 55
+      - charts: [delivery_review]
+        height: 35
+
+  - key: vouchers
+    title: "Retail: vouchers"
+    filters:
+      - {name: Date, type: time}
+      - {name: Customer region, type: select, dataset: orders, column: customer_region}
+    rows:
+      - charts: [voucher_spend_kpi, voucher_rate_kpi, voucher_share_kpi]
+        height: 22
+      - markdown: >-
+          Olist doesn't record who funds vouchers. If customers use them more often right after
+          a late or badly reviewed order, many are **compensation** (an operations cost), not
+          **campaigns** (a marketing cost).
+        height: 12
+      - charts: [voucher_by_experience, voucher_by_category]
+        height: 55
+      - charts: [voucher_trend]
+        height: 45
+
+  - key: funnel
+    title: "Retail: website funnel"
+    filters:
+      - {name: Date, type: time}
+      - {name: Device, type: select, dataset: funnel_daily, column: device}
+    rows:
+      - charts: [funnel_sessions, funnel_conversion]
+        height: 22
+      - markdown: >-
+          Sessions come from the simulated clickstream. With `CLICKSTREAM_SCALE` below 1.0
+          only part of the browsing sessions are generated (purchases never are), so
+          conversion looks higher than it is. Replay at scale 1.0 for realistic rates.
+        height: 12
+      - charts: [funnel_by_channel, funnel_by_device]
+        height: 50
+      - charts: [funnel_steps]
+        height: 35
+
+  - key: customers
+    title: "Retail: customers"
+    filters:
+      - {name: First order date, type: time}
+      - {name: Region, type: select, dataset: customers, column: region}
+    rows:
+      - charts: [customers_kpi, customers_repeat, customers_orders]
+        height: 22
+      - markdown: >-
+          A customer is a person (Olist's customer_unique_id), not the per-order customer ID.
+          Recent first-order months show lower repeat rates partly because those customers
+          have had less time to order again.
+        height: 12
+      - charts: [customers_cohorts, customers_by_region]
+        height: 50
+      - charts: [customers_cohort_table]
+        height: 60

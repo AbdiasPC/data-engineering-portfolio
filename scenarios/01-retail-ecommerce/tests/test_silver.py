@@ -113,6 +113,7 @@ def built(tmp_path_factory):
         "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
     }
     dbt(["build"], env)
+    store["warehouse"] = warehouse
     # same process as dbt, which keeps the file open: connect with the same (default) settings
     with duckdb.connect(str(warehouse)) as con:
         yield con, store, ledger
@@ -304,6 +305,7 @@ GOLD_MODELS = {
     "dim_date", "dim_customer", "dim_seller", "dim_product", "dim_channel",
     "fact_order_items", "fact_order_fulfillment", "fact_sessions",
     "agg_daily_sales", "agg_funnel_daily",
+    "bi_orders", "bi_sales_daily", "bi_funnel_daily", "bi_customers",
 }  # fmt: skip
 
 
@@ -328,6 +330,99 @@ def test_silver_builds_before_any_web_traffic(built, tmp_path):
     with duckdb.connect(str(warehouse)) as con:  # same settings as dbt, which keeps it open
         assert rows(con, "SELECT count(*) FROM silver.silver_clickstream_events") == [(0,)]
         assert rows(con, "SELECT count(*) FROM silver.silver_sessions") == [(0,)]
+
+
+@pytest.fixture(scope="module")
+def bi_snapshot(built, tmp_path_factory):
+    """The BI snapshot of this warehouse. The test process already has the
+    warehouse open (DuckDB won't attach it twice), so snapshot a copy."""
+    import shutil
+
+    from retail.bi import snapshot
+
+    con, store, _ = built
+    con.execute("CHECKPOINT")
+    root = tmp_path_factory.mktemp("bi")
+    shutil.copy(store["warehouse"], root / "copy.duckdb")
+    counts = snapshot(root / "copy.duckdb", root / "retail.duckdb")
+    return root / "retail.duckdb", counts
+
+
+@pytest.mark.postgres
+def test_the_bi_snapshot_holds_every_gold_table(built, bi_snapshot):
+    con, _, _ = built
+    path, counts = bi_snapshot
+    gold = dict(rows(con, "SELECT table_name, estimated_size FROM duckdb_tables() "
+                          "WHERE schema_name = 'gold'"))  # fmt: skip
+    assert set(counts) == set(gold)
+    for table, count in counts.items():
+        assert count == rows(con, f"SELECT count(*) FROM gold.{table}")[0][0], table
+    assert not path.with_suffix(".tmp").exists()  # written aside, then renamed into place
+
+
+@pytest.mark.postgres
+def test_every_measure_runs_and_the_headline_numbers_match_gold(built, bi_snapshot):
+    """Each measure's Superset SQL runs on its table; the headline ones equal
+    numbers computed independently (from the store, or straight from gold)."""
+    from retail.bi import load_spec
+
+    _, store, _ = built
+    spec = load_spec(BI_DIR)
+    with duckdb.connect(str(bi_snapshot[0]), read_only=True) as con:
+        value = {}
+        for name, measure in spec.measures.items():
+            table = spec.datasets[measure["dataset"]]["table"]
+            value[name] = con.execute(f"SELECT {measure['superset']} FROM gold.{table}").fetchone()[
+                0
+            ]
+        on_time = rows(
+            con,
+            "SELECT avg(CASE WHEN is_late THEN 0.0 ELSE 1.0 END) "
+            "FROM gold.fact_order_fulfillment WHERE is_delivered",
+        )[0][0]
+        sessions = rows(con, "SELECT count(*) FROM gold.fact_sessions")[0][0]
+    assert value["gmv"] == value["order_gmv"] == store["revenue"][0]
+    assert value["net_revenue"] == store["revenue"][1]
+    assert value["orders"] == store["counts"]["orders"]
+    assert value["order_voucher_spend"] == store["vouchers"]
+    assert value["customers"] == store["people"]
+    assert value["sessions"] == sessions
+    assert value["on_time_rate"] == pytest.approx(on_time)
+
+
+@pytest.mark.postgres
+def test_the_superset_bundle_is_complete_and_consistent(bi_snapshot):
+    """Every chart's measures exist on its dataset, every column a chart uses
+    exists in its table, and every dashboard points at charts in the bundle."""
+    from retail.bi import bundle_files, load_spec
+
+    spec = load_spec(BI_DIR)
+    files = bundle_files(spec, bi_snapshot[0], "duckdb:////app/bi/retail.duckdb")
+    datasets = {f["uuid"]: f for p, f in files.items() if "/datasets/" in p}
+    charts = {f["uuid"]: f for p, f in files.items() if "/charts/" in p}
+    dashboards = [f for p, f in files.items() if "/dashboards/" in p]
+    assert files["retail_bi/metadata.yaml"]["type"] == "assets"  # imported with overwrite
+    assert len(datasets) == 4 and len(charts) == len(spec.charts) and len(dashboards) == 5
+    for chart in charts.values():
+        dataset = datasets[chart["dataset_uuid"]]
+        metrics = {m["metric_name"] for m in dataset["metrics"]}
+        columns = {c["column_name"] for c in dataset["columns"]}
+        params = chart["params"]
+        used = params.get("metrics") or [params["metric"]]
+        assert set(used) <= metrics, chart["slice_name"]
+        wanted = {params.get("x_axis"), *params.get("groupby", [])} - {None}
+        assert wanted <= columns, chart["slice_name"]
+    for dashboard in dashboards:
+        for item in dashboard["position"].values():
+            if isinstance(item, dict) and item.get("type") == "CHART":
+                assert item["meta"]["uuid"] in charts
+        for flt in dashboard["metadata"]["native_filter_configuration"]:
+            for target in flt["targets"]:
+                if target:
+                    assert target["datasetUuid"] in datasets
+
+
+BI_DIR = Path(__file__).resolve().parents[1] / "bi"
 
 
 def test_dbt_project_parses_without_a_lake(tmp_path):

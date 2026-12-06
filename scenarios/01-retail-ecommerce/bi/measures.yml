@@ -1,0 +1,293 @@
+# Shared measure definitions for the retail dashboards.
+#
+# One place for every number a dashboard shows: what it means, how Superset
+# computes it (SQL over the dataset) and how QuickSight will (its formula
+# language). The Superset dashboards are generated from this file, and the
+# tests check each Superset expression against gold. The QuickSight formulas
+# are written alongside and get checked in the cloud step.
+#
+# The heavy logic lives in gold (dbt). What's left here is sums and ratios of
+# sums. Yes/no facts are 0/1 columns (*_flag), because QuickSight has no boolean
+# type, so every rate is sum(flag) / sum(base flag) in both tools.
+# A ratio is always a ratio of sums, never an average of row-level ratios.
+
+# Column labels are the names business users see, in both tools.
+datasets:
+  orders:
+    table: bi_orders
+    time_column: purchased_at
+    description: One row per order, with delivery, review, voucher and payment facts.
+    labels:
+      purchased_at: Purchase date
+      customer_region: Customer region
+      customer_state: Customer state
+      channel_group: Channel
+      main_payment_type: Payment type
+      delivery_outcome: Delivery outcome
+      distance_band: Seller-to-customer distance
+      previous_experience: Previous order
+  sales_daily:
+    table: bi_sales_daily
+    time_column: full_date
+    description: Daily sales by product category, customer region and seller region.
+    labels:
+      full_date: Date
+      category: Category
+      customer_region: Customer region
+      seller_region: Seller region
+  funnel_daily:
+    table: bi_funnel_daily
+    time_column: full_date
+    description: Daily website sessions at each funnel step, by channel and device.
+    labels:
+      full_date: Date
+      channel_group: Channel
+      utm_source: Source
+      utm_medium: Medium
+      device: Device
+  customers:
+    table: bi_customers
+    time_column: first_order_date
+    description: One row per customer (person, not per-order customer ID).
+    labels:
+      first_order_date: First order date
+      first_order_month: First order month
+      region: Region
+      state: State
+
+measures:
+  # --- Sales (sales_daily) ------------------------------------------------------
+  - name: gmv
+    label: GMV (R$)
+    dataset: sales_daily
+    definition: Item value of every order placed, before cancellations, without freight. Measures demand.
+    superset: SUM(gmv)
+    quicksight: sum({gmv})
+    format: ",.0f"
+
+  - name: net_revenue
+    label: Net revenue (R$)
+    dataset: sales_daily
+    definition: Item value plus freight, only for orders not canceled or unavailable. What the business keeps.
+    superset: SUM(net_revenue)
+    quicksight: sum({net_revenue})
+    format: ",.0f"
+
+  - name: items_sold
+    label: Items sold
+    dataset: sales_daily
+    definition: Order items placed.
+    superset: SUM(items)
+    quicksight: sum({items})
+    format: ",.0f"
+
+  - name: freight_share
+    label: Freight share of item value
+    dataset: sales_daily
+    definition: Freight charged as a share of item value. High values hurt conversion and reviews.
+    superset: SUM(freight) / NULLIF(SUM(gmv), 0)
+    quicksight: sum({freight}) / sum({gmv})
+    format: ".1%"
+
+  - name: voucher_spend
+    label: Voucher spend (R$)
+    dataset: sales_daily
+    definition: Order value paid with vouchers, spread over each order's items by value.
+    superset: SUM(voucher_spend)
+    quicksight: sum({voucher_spend})
+    format: ",.0f"
+
+  # --- Orders (orders) ----------------------------------------------------------
+  - name: orders
+    label: Orders
+    dataset: orders
+    definition: Orders placed, including canceled ones.
+    superset: SUM(order_flag)
+    quicksight: sum({order_flag})
+    format: ",.0f"
+
+  - name: order_gmv
+    label: GMV (R$)
+    dataset: orders
+    definition: Same as GMV, from the order-level table (for order-level breakdowns).
+    superset: SUM(order_gmv)
+    quicksight: sum({order_gmv})
+    format: ",.0f"
+
+  - name: avg_order_value
+    label: Average order value (R$)
+    dataset: orders
+    definition: GMV per order placed.
+    superset: SUM(order_gmv) / NULLIF(SUM(order_flag), 0)
+    quicksight: sum({order_gmv}) / sum({order_flag})
+    format: ",.2f"
+
+  - name: cancel_rate
+    label: Canceled or unavailable
+    dataset: orders
+    definition: Share of orders placed that were canceled or unavailable.
+    superset: SUM(canceled_flag) * 1.0 / NULLIF(SUM(order_flag), 0)
+    quicksight: sum({canceled_flag}) / sum({order_flag})
+    format: ".1%"
+
+  - name: on_time_rate
+    label: Delivered on time
+    dataset: orders
+    definition: Share of delivered orders that arrived by the promised date.
+    superset: (SUM(delivered_flag) - SUM(late_flag)) * 1.0 / NULLIF(SUM(delivered_flag), 0)
+    quicksight: (sum({delivered_flag}) - sum({late_flag})) / sum({delivered_flag})
+    format: ".1%"
+
+  - name: late_orders
+    label: Late deliveries
+    dataset: orders
+    definition: Delivered orders that arrived after the promised date.
+    superset: SUM(late_flag)
+    quicksight: sum({late_flag})
+    format: ",.0f"
+
+  - name: seller_share_of_late
+    label: Late deliveries caused by the seller
+    dataset: orders
+    definition: Share of late deliveries where the seller handed the order to the carrier after its deadline (the rest are the carrier's).
+    superset: SUM(seller_late_flag) * 1.0 / NULLIF(SUM(late_flag), 0)
+    quicksight: sum({seller_late_flag}) / sum({late_flag})
+    format: ".1%"
+
+  - name: avg_days_to_deliver
+    label: Days to deliver (average)
+    dataset: orders
+    definition: Purchase to delivery, delivered orders only.
+    superset: AVG(days_to_deliver)
+    quicksight: avg({days_to_deliver})
+    format: ",.1f"
+
+  - name: avg_days_vs_estimate
+    label: Days vs. promised date (average)
+    dataset: orders
+    definition: Delivered minus promised date. Negative means early.
+    superset: AVG(days_vs_estimate)
+    quicksight: avg({days_vs_estimate})
+    format: ",.1f"
+
+  - name: avg_seller_handling_days
+    label: Seller handling days (average)
+    dataset: orders
+    definition: Approval to hand-off to the carrier.
+    superset: AVG(seller_handling_days)
+    quicksight: avg({seller_handling_days})
+    format: ",.1f"
+
+  - name: avg_carrier_transit_days
+    label: Carrier transit days (average)
+    dataset: orders
+    definition: Hand-off to the carrier to delivery.
+    superset: AVG(carrier_transit_days)
+    quicksight: avg({carrier_transit_days})
+    format: ",.1f"
+
+  - name: avg_review_score
+    label: Review score (average)
+    dataset: orders
+    definition: Average review score (1-5) of reviewed orders.
+    superset: SUM(review_score_or_zero) / NULLIF(SUM(reviewed_flag), 0)
+    quicksight: sum({review_score_or_zero}) / sum({reviewed_flag})
+    format: ",.2f"
+
+  - name: voucher_order_rate
+    label: Orders using a voucher
+    dataset: orders
+    definition: Share of orders paid at least partly with a voucher.
+    superset: SUM(voucher_flag) * 1.0 / NULLIF(SUM(order_flag), 0)
+    quicksight: sum({voucher_flag}) / sum({order_flag})
+    format: ".1%"
+
+  - name: order_voucher_spend
+    label: Voucher spend (R$)
+    dataset: orders
+    definition: Voucher payments, order level.
+    superset: SUM(voucher_amount)
+    quicksight: sum({voucher_amount})
+    format: ",.0f"
+
+  - name: voucher_share_of_payment
+    label: Voucher share of payments
+    dataset: orders
+    definition: Share of all money paid that came from vouchers.
+    superset: SUM(voucher_amount) / NULLIF(SUM(amount_paid), 0)
+    quicksight: sum({voucher_amount}) / sum({amount_paid})
+    format: ".2%"
+
+  - name: installment_rate
+    label: Paid in installments
+    dataset: orders
+    definition: Share of orders paid in more than one installment.
+    superset: SUM(installment_flag) * 1.0 / NULLIF(SUM(order_flag), 0)
+    quicksight: sum({installment_flag}) / sum({order_flag})
+    format: ".1%"
+
+  # --- Website funnel (funnel_daily) --------------------------------------------
+  - name: sessions
+    label: Sessions
+    dataset: funnel_daily
+    definition: Website visits, one per browsing session (purchasing or not).
+    superset: SUM(sessions)
+    quicksight: sum({sessions})
+    format: ",.0f"
+
+  - name: product_view_rate
+    label: Viewed a product
+    dataset: funnel_daily
+    definition: Share of sessions that viewed at least one product.
+    superset: SUM(sessions_with_product_view) * 1.0 / NULLIF(SUM(sessions), 0)
+    quicksight: sum({sessions_with_product_view}) / sum({sessions})
+    format: ".1%"
+
+  - name: cart_rate
+    label: Added to cart
+    dataset: funnel_daily
+    definition: Share of sessions that added something to the cart.
+    superset: SUM(sessions_with_cart) * 1.0 / NULLIF(SUM(sessions), 0)
+    quicksight: sum({sessions_with_cart}) / sum({sessions})
+    format: ".1%"
+
+  - name: checkout_rate
+    label: Started checkout
+    dataset: funnel_daily
+    definition: Share of sessions that started checkout.
+    superset: SUM(sessions_with_checkout) * 1.0 / NULLIF(SUM(sessions), 0)
+    quicksight: sum({sessions_with_checkout}) / sum({sessions})
+    format: ".1%"
+
+  - name: conversion_rate
+    label: Conversion rate
+    dataset: funnel_daily
+    definition: Share of sessions that ended in a purchase.
+    superset: SUM(sessions_with_purchase) * 1.0 / NULLIF(SUM(sessions), 0)
+    quicksight: sum({sessions_with_purchase}) / sum({sessions})
+    format: ".2%"
+
+  # --- Customers (customers) -----------------------------------------------------
+  - name: customers
+    label: Customers
+    dataset: customers
+    definition: Distinct people who placed at least one order.
+    superset: SUM(customer_flag)
+    quicksight: sum({customer_flag})
+    format: ",.0f"
+
+  - name: repeat_rate
+    label: Repeat customers
+    dataset: customers
+    definition: Share of customers with more than one order.
+    superset: SUM(repeat_flag) * 1.0 / NULLIF(SUM(customer_flag), 0)
+    quicksight: sum({repeat_flag}) / sum({customer_flag})
+    format: ".2%"
+
+  - name: orders_per_customer
+    label: Orders per customer
+    dataset: customers
+    definition: Orders placed per customer.
+    superset: SUM(orders) * 1.0 / NULLIF(SUM(customer_flag), 0)
+    quicksight: sum({orders}) / sum({customer_flag})
+    format: ",.3f"
