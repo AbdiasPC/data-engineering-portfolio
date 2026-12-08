@@ -1,6 +1,6 @@
 retail:
-  # local: the lake is a folder. s3: the lake is an S3 bucket (Floci now, AWS
-  # later). The Makefile picks s3 with FLOCI=1.
+  # local: the lake is a folder. s3: the lake is an S3 bucket, on Floci or on
+  # AWS. The Makefile picks s3 with FLOCI=1 or ON_AWS=1.
   target: "{{ env_var('DBT_TARGET', 'local') }}"
   outputs:
     local:
@@ -23,3 +23,5 @@ retail:
         s3_use_ssl: "{{ env_var('DUCKDB_S3_USE_SSL', 'true') }}"
         s3_access_key_id: "{{ env_var('AWS_ACCESS_KEY_ID', '') }}"
         s3_secret_access_key: "{{ env_var('AWS_SECRET_ACCESS_KEY', '') }}"
+        # Set on real AWS, where the CLI login gives temporary credentials
+        s3_session_token: "{{ env_var('AWS_SESSION_TOKEN', '') }}"

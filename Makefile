@@ -14,11 +14,14 @@ CLICKSTREAM_SCALE ?= 0.1
 # With FLOCI=1 they live on Floci, the local AWS emulator, instead: an S3 bucket
 # and a DynamoDB table that Terraform creates (`make infra-up` first). The
 # pipeline never creates them itself.
+# With ON_AWS=1 they live on the real AWS account, in the bucket and table that
+# make aws-apply created (sign in first with make aws-login).
 FLOCI ?=
+ON_AWS ?=
 FLOCI_IMAGE ?= floci/floci:2.6.0
 FLOCI_ENDPOINT ?= http://localhost:4566
-LAKE_URL ?= $(if $(FLOCI),s3://retail-lake,file://data/lake)
-STATE_URL ?= $(if $(FLOCI),dynamodb://etl_control,file://data/state)
+LAKE_URL ?= $(if $(ON_AWS),s3://retail-lake-$(AWS_ACCOUNT)-$(AWS_REGION),$(if $(FLOCI),s3://retail-lake,file://data/lake))
+STATE_URL ?= $(if $(ON_AWS)$(FLOCI),dynamodb://etl_control,file://data/state)
 # Floci accepts any credentials: these are placeholders, not secrets
 FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=$(FLOCI_ENDPOINT) AWS_ACCESS_KEY_ID=test \
 	AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
@@ -28,7 +31,7 @@ FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=$(FLOCI_ENDPOINT) AWS_ACCESS_KEY_ID=t
 # Local warehouse built by dbt from the lake (silver and gold)
 WAREHOUSE_PATH ?= $(CURDIR)/data/warehouse/retail.duckdb
 DBT_DIR := scenarios/01-retail-ecommerce/dbt
-DBT_ENV = DBT_TARGET=$(if $(FLOCI),s3,local) LAKE_PATH=$(if $(FLOCI),$(LAKE_URL),$(CURDIR)/data/lake) \
+DBT_ENV = DBT_TARGET=$(if $(ON_AWS)$(FLOCI),s3,local) LAKE_PATH=$(if $(ON_AWS)$(FLOCI),$(LAKE_URL),$(CURDIR)/data/lake) \
 	WAREHOUSE_PATH=$(WAREHOUSE_PATH) \
 	DBT_SEND_ANONYMOUS_USAGE_STATS=false
 TF_LOCAL := platform/terraform/envs/local
@@ -68,6 +71,21 @@ KUBECTL := $(TOOLS_BIN)/kubectl
 HELM := $(TOOLS_BIN)/helm
 TERRAFORM := $(TOOLS_BIN)/terraform
 AWS := $(TOOLS_BIN)/aws
+
+ifdef ON_AWS
+ifdef FLOCI
+$(error Choose one: ON_AWS=1 or FLOCI=1)
+endif
+AWS_ACCOUNT := $(shell $(AWS) sts get-caller-identity --profile $(AWS_TF_PROFILE) --query Account --output text 2>/dev/null)
+ifeq ($(AWS_ACCOUNT),)
+$(error Not signed in to AWS: run make aws-login first)
+endif
+endif
+# The pipeline's AWS credentials: short-lived keys from the CLI login, loaded
+# into the command's environment by the shell (so make never prints them).
+# boto3 and DuckDB both read them from there.
+AWS_RUN_ENV = $(if $(ON_AWS),eval "$$($(AWS) configure export-credentials --profile $(AWS_LOGIN_PROFILE) --format env)" && \
+	AWS_DEFAULT_REGION=$(AWS_REGION),)
 AIRFLOW_VERSION ?= 3.2.2
 AIRFLOW_CHART_VERSION ?= 1.22.0
 AIRFLOW_NS ?= airflow
@@ -124,17 +142,17 @@ replay: ## Replay the next DAYS simulated days: store changes and clickstream (m
 		--clickstream-dir data/raw/clickstream --clickstream-scale $(CLICKSTREAM_SCALE)
 
 extract: ## Extract store changes since the last run into the bronze layer of the lake
-	$(FLOCI_ENV) $(BIN)/python -m retail.extract --database-url $(DATABASE_URL) \
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.extract --database-url $(DATABASE_URL) \
 		--lake $(LAKE_URL) --state $(STATE_URL)
 
 compact: ## Compact raw clickstream files into bronze Parquet (only days that changed)
-	$(FLOCI_ENV) $(BIN)/python -m retail.compact --raw file://data/raw/clickstream --lake $(LAKE_URL)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.compact --raw file://data/raw/clickstream --lake $(LAKE_URL)
 
 ingest: extract compact ## Extract the store and compact the clickstream into bronze
 
 transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
-	$(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
 floci-up: ## Start Floci, the local AWS emulator, on port 4566 (data kept in data/floci)
 	mkdir -p data/floci
@@ -202,8 +220,12 @@ aws-init: tools
 TF_AWS_PLAN := aws.tfplan
 
 aws-plan: aws-init ## Show what Terraform would change on AWS and save that plan (changes nothing)
-	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) plan -input=false -out=$(TF_AWS_PLAN)
-	@echo "Plan saved. Review it above, then run make aws-apply to carry out exactly this plan."
+	@$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) plan -input=false -detailed-exitcode -out=$(TF_AWS_PLAN); \
+	case $$? in \
+		0) rm -f $(TF_AWS)/$(TF_AWS_PLAN); echo "Nothing to apply: AWS matches the code." ;; \
+		2) echo "Plan saved. Review it above, then run make aws-apply to carry out exactly this plan." ;; \
+		*) exit 1 ;; \
+	esac
 
 aws-apply: aws-init ## Carry out the plan saved by make aws-plan (shows it and asks for "yes" first)
 	@test -f $(TF_AWS)/$(TF_AWS_PLAN) || { echo "No saved plan: run make aws-plan first"; exit 1; }

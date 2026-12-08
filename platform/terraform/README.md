@@ -56,9 +56,20 @@ The account is a "Sign up for AWS (new)" project in `us-east-2`. Its access is s
 |---|---|
 | `make aws-login` / `make aws-logout` | Sign the CLI in or out on this machine. |
 | `make aws-whoami` | The account and identity Terraform will use. |
-| `make aws-plan` | What would change on AWS, saved as a plan; changes nothing. |
+| `make aws-plan` | What would change on AWS, saved as a plan; changes nothing. Says so when there's nothing to apply. |
 | `make aws-apply` | Carry out exactly the saved plan, after you confirm. |
 | `make aws-destroy` | Lift the deletion protection, then delete everything, data included. Asks twice. |
+
+### The pipeline on AWS
+
+With `ON_AWS=1`, the same targets read and write the real lake and state table:
+
+```bash
+make ingest ON_AWS=1     # store and clickstream into s3://retail-lake-<account>-us-east-2
+make transform ON_AWS=1  # dbt reads bronze from S3 and builds silver and gold
+```
+
+The source store (Postgres) and the dbt warehouse (DuckDB) stay on your machine; only the lake and the watermarks move to AWS. The make targets load the CLI login's temporary keys into each command's environment without printing them, and boto3 and DuckDB read them from there. The keys are short-lived and are not refreshed during a run: if a long run stops with an expired-token error, run `make aws-login` and start it again. Extraction resumes from the last saved watermarks.
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
 
