@@ -30,7 +30,10 @@ import yaml
 NAMESPACE = uuid.UUID("6f1f7a4e-3c2b-4d8e-9a5f-0b7c1d2e3f40")
 VERSION = "1.0.0"
 SCHEMA = "gold"
-DATABASE_NAME = "Retail gold (DuckDB)"
+# The same dashboards can read the local snapshot (DuckDB) or the lake on AWS
+# (Athena): only the database connection and the schema change. Both keep the
+# same uuid, so switching re-points the existing charts instead of copying them.
+DATABASE_NAMES = {"duckdb": "Retail gold (DuckDB)", "awsathena": "Retail gold (Athena)"}
 BUNDLE_ROOT = "retail_bi"
 TIME_TYPES = ("DATE", "TIMESTAMP")
 
@@ -174,9 +177,19 @@ def table_columns(warehouse: Path, tables: list[str]) -> dict[str, list[tuple[st
         }
 
 
+def engine_of(uri: str) -> str:
+    engine = uri.split(":", 1)[0].split("+", 1)[0]
+    if engine not in DATABASE_NAMES:
+        raise SpecError(f"unsupported database {uri!r}: use duckdb:// or awsathena+rest://")
+    return engine
+
+
 def database_asset(uri: str) -> dict[str, Any]:
+    engine = engine_of(uri)
+    # The DuckDB snapshot is read-only: open it that way, so several users never lock it
+    connect_args = {"read_only": True} if engine == "duckdb" else {}
     return {
-        "database_name": DATABASE_NAME,
+        "database_name": DATABASE_NAMES[engine],
         "sqlalchemy_uri": uri,
         "cache_timeout": None,
         "expose_in_sqllab": True,
@@ -185,14 +198,15 @@ def database_asset(uri: str) -> dict[str, Any]:
         "allow_cvas": False,
         "allow_dml": False,
         "allow_csv_upload": False,
-        # The snapshot is read-only: open it that way, so several users never lock it
-        "extra": {"engine_params": {"connect_args": {"read_only": True}}},
+        "extra": {"engine_params": {"connect_args": connect_args}},
         "uuid": stable_uuid("database", "retail"),
         "version": VERSION,
     }
 
 
-def dataset_asset(key: str, spec: Spec, columns: list[tuple[str, str]]) -> dict[str, Any]:
+def dataset_asset(
+    key: str, spec: Spec, columns: list[tuple[str, str]], schema: str = SCHEMA
+) -> dict[str, Any]:
     dataset = spec.datasets[key]
     if not columns:
         raise SpecError(f"dataset {key}: table {SCHEMA}.{dataset['table']} not found")
@@ -206,7 +220,7 @@ def dataset_asset(key: str, spec: Spec, columns: list[tuple[str, str]]) -> dict[
         "default_endpoint": None,
         "offset": 0,
         "cache_timeout": None,
-        "schema": SCHEMA,
+        "schema": schema,
         "sql": None,
         "params": None,
         "template_params": None,
@@ -464,8 +478,15 @@ def dashboard_asset(dashboard: dict[str, Any], spec: Spec) -> dict[str, Any]:
     }
 
 
-def bundle_files(spec: Spec, warehouse: Path, database_uri: str) -> dict[str, dict[str, Any]]:
-    """Every file of the import bundle, by path inside the zip."""
+def bundle_files(
+    spec: Spec, warehouse: Path, database_uri: str, schema: str = SCHEMA
+) -> dict[str, dict[str, Any]]:
+    """Every file of the import bundle, by path inside the zip.
+
+    Column types come from the snapshot; ``schema`` is where the tables are in
+    the database Superset opens (``gold`` in the snapshot, the Glue database on
+    Athena).
+    """
     columns = table_columns(warehouse, [d["table"] for d in spec.datasets.values()])
     files: dict[str, dict[str, Any]] = {
         f"{BUNDLE_ROOT}/metadata.yaml": {
@@ -477,7 +498,7 @@ def bundle_files(spec: Spec, warehouse: Path, database_uri: str) -> dict[str, di
     }
     for key, dataset in spec.datasets.items():
         files[f"{BUNDLE_ROOT}/datasets/retail_gold/{dataset['table']}.yaml"] = dataset_asset(
-            key, spec, columns[dataset["table"]]
+            key, spec, columns[dataset["table"]], schema
         )
     for key, chart in spec.charts.items():
         files[f"{BUNDLE_ROOT}/charts/{key}.yaml"] = chart_asset(key, chart, spec)
@@ -512,6 +533,7 @@ def main(argv: list[str] | None = None) -> None:
     bundle.add_argument("--bi-dir", type=Path, required=True)
     bundle.add_argument("--snapshot", type=Path, required=True, help="to read column types")
     bundle.add_argument("--database-uri", required=True, help="as Superset will open it")
+    bundle.add_argument("--schema", default=SCHEMA, help="where the tables are in that database")
     bundle.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args(argv)
@@ -523,7 +545,7 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"  {table:<18} {counts[table]:>10,} rows")
     else:
         spec = load_spec(args.bi_dir)
-        files = bundle_files(spec, args.snapshot, args.database_uri)
+        files = bundle_files(spec, args.snapshot, args.database_uri, args.schema)
         write_bundle(files, args.out)
         print(
             f"Bundle {args.out}: {len(spec.datasets)} datasets, {len(spec.measures)} measures, "

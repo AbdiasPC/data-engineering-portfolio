@@ -97,3 +97,35 @@ def test_every_chart_reacts_to_the_dashboard_date_filter(spec):
                 "subject": spec.datasets[chart["dataset"]]["time_column"],
             }
         ], key
+
+
+def test_the_same_dashboards_can_read_gold_through_athena(tmp_path, spec):
+    """Only the connection and the schema change; uuids stay, so charts are re-pointed."""
+    import duckdb
+
+    from retail.bi import bundle_files
+
+    snapshot_path = tmp_path / "bi.duckdb"
+    con = duckdb.connect(str(snapshot_path))
+    con.execute("CREATE SCHEMA gold")
+    for dataset in spec.datasets.values():  # the time column is all the bundle needs
+        con.execute(f"CREATE TABLE gold.{dataset['table']} ({dataset['time_column']} DATE)")
+    con.close()
+    uri = "awsathena+rest://@athena.us-east-2.amazonaws.com:443/retail_lake?work_group=retail"
+    athena = bundle_files(spec, snapshot_path, uri, schema="retail_lake")
+    duck = bundle_files(spec, snapshot_path, "duckdb:////app/bi/retail.duckdb")
+
+    db = athena["retail_bi/databases/retail_gold.yaml"]
+    assert db["database_name"] == "Retail gold (Athena)"
+    assert db["sqlalchemy_uri"] == uri
+    assert db["extra"]["engine_params"]["connect_args"] == {}
+    assert db["uuid"] == duck["retail_bi/databases/retail_gold.yaml"]["uuid"]
+    datasets = [v for k, v in athena.items() if "/datasets/" in k]
+    assert datasets and all(d["schema"] == "retail_lake" for d in datasets)
+
+
+def test_unknown_databases_are_refused():
+    from retail.bi import SpecError, database_asset
+
+    with pytest.raises(SpecError, match="unsupported database"):
+        database_asset("postgresql://localhost/retail")

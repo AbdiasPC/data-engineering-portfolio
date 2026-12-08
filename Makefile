@@ -314,13 +314,22 @@ BI_DIR := scenarios/01-retail-ecommerce/bi
 BI_DATA := data/bi
 # Superset reads this copy of gold, never the warehouse Airflow rebuilds every hour
 BI_SNAPSHOT := $(BI_DATA)/retail.duckdb
+# With ON_AWS=1 the same dashboards read gold from the lake through Athena, in the
+# retail workgroup (make publish ON_AWS=1 first). Superset signs in with your
+# CLI login: ~/.aws is shared with the container, and boto3 refreshes the
+# short-lived credentials like the CLI does, for up to 12 hours.
+BI_DATABASE_URI = $(if $(ON_AWS),awsathena+rest://@athena.$(AWS_REGION).amazonaws.com:443/$(CATALOG_DATABASE)?work_group=$(ATHENA_WORKGROUP),duckdb:////app/bi/retail.duckdb)
+BI_SCHEMA = $(if $(ON_AWS),$(CATALOG_DATABASE),gold)
+BI_AWS_ARGS = $(if $(ON_AWS),-v $(HOME)/.aws:/aws -e AWS_CONFIG_FILE=/aws/config \
+	-e AWS_SHARED_CREDENTIALS_FILE=/aws/credentials -e AWS_LOGIN_CACHE_DIRECTORY=/aws/login/cache \
+	-e AWS_PROFILE=$(AWS_LOGIN_PROFILE) -e AWS_DEFAULT_REGION=$(AWS_REGION))
 
 bi-snapshot: ## Copy the gold tables into data/bi/retail.duckdb for Superset
 	$(BIN)/python -m retail.bi snapshot --warehouse $(WAREHOUSE_PATH) --out $(BI_SNAPSHOT)
 
 bi-bundle: bi-snapshot ## Generate the Superset dashboards bundle from bi/measures.yml and bi/dashboards.yml
 	$(BIN)/python -m retail.bi bundle --bi-dir $(BI_DIR) --snapshot $(BI_SNAPSHOT) \
-		--database-uri duckdb:////app/bi/retail.duckdb --out $(BI_DATA)/bundle.zip
+		--database-uri '$(BI_DATABASE_URI)' --schema $(BI_SCHEMA) --out $(BI_DATA)/bundle.zip
 
 bi-image: ## Build the Superset image, with the pipeline's DuckDB version
 	docker build -f platform/superset/Dockerfile --build-arg SUPERSET_VERSION=$(SUPERSET_VERSION) \
@@ -334,14 +343,14 @@ bi-up: bi-image bi-bundle ## Start Superset on http://localhost:8088 (admin / ad
 	docker run -d --name superset -p 8088:8088 \
 		-e SUPERSET_SECRET_KEY="$$(cat data/superset/secret_key)" \
 		-v $(CURDIR)/data/superset:/app/superset_home -v $(CURDIR)/$(BI_DATA):/app/bi:ro \
-		retail-superset:$(SUPERSET_VERSION)
+		$(BI_AWS_ARGS) retail-superset:$(SUPERSET_VERSION)
 	@for i in $$(seq 1 60); do curl -sf http://localhost:8088/health >/dev/null && break; sleep 2; done
 	docker exec superset superset db upgrade
 	@docker exec superset superset fab create-admin --username admin --firstname Admin \
 		--lastname Local --email admin@localhost --password admin || true
 	docker exec superset superset init
 	docker exec superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
-	@echo "Superset is up: http://localhost:8088 (admin / admin), dashboards under 'Retail'."
+	@echo "Superset is up: http://localhost:8088 (admin / admin), dashboards under 'Retail'$(if $(ON_AWS), reading gold through Athena)."
 
 bi-refresh: bi-bundle ## Refresh the dashboards with the latest gold (Superset keeps running)
 	docker exec superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
