@@ -6,10 +6,12 @@ Terraform owns every piece of infrastructure the pipeline uses. The pipeline onl
 platform/terraform/
 ├── modules/retail_data/   # what the scenario needs, written once
 └── envs/
-    └── local/             # that module on Floci, the AWS emulator on your machine
+    ├── local/             # that module on Floci, the AWS emulator on your machine
+    ├── aws-bootstrap/     # once: the S3 bucket that holds envs/aws's state
+    └── aws/               # that module on the real AWS account, state in S3
 ```
 
-`envs/aws` (the same module on real AWS, with remote state) arrives with the cloud window. The module doesn't change; only the provider settings do.
+The module is the same everywhere; only the provider settings change.
 
 ## What it creates
 
@@ -41,6 +43,24 @@ make infra-plan      # what Terraform would change: nothing, if all is in sync
 | `make infra-destroy` | Deletes the bucket, table and catalog, **with their data**. |
 
 Terraform itself comes from `make tools` (pinned version, checksum verified), like kind and Helm. The local state file lives in `envs/local` and is git-ignored.
+
+## Run it on AWS
+
+The account is a "Sign up for AWS (new)" project in `us-east-2`. Its access is set up with no access keys at all:
+
+1. **`make aws-login`** runs `aws login`, which opens the browser. You sign in with the normal console login (AWS Builder ID and MFA) and pick the project. The AWS CLI then holds short-lived credentials and refreshes them for up to 12 hours. The target also writes a second profile, `portfolio-tf`, through which Terraform borrows those credentials (`credential_process`). It ends by showing the account and identity in use.
+2. **`make aws-bootstrap`** (once) creates the bucket for Terraform's state, `dep-tfstate-<account>-us-east-2`: versioned, encrypted, private, and protected from `destroy`.
+3. **`make aws-plan`**, then **`make aws-apply`**, create the same bucket, table and catalog as on Floci. The lake bucket is `retail-lake-<account>-us-east-2`, because bucket names are global. Apply always stops for you to type `yes`.
+
+| Command | What it does |
+|---|---|
+| `make aws-login` / `make aws-logout` | Sign the CLI in or out on this machine. |
+| `make aws-whoami` | The account and identity Terraform will use. |
+| `make aws-plan` | What would change on AWS; changes nothing. |
+| `make aws-apply` | Create or update, after you confirm. |
+| `make aws-destroy` | Lift the deletion protection, then delete everything, data included. Asks twice. |
+
+The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
 
 ## Airflow on Floci
 

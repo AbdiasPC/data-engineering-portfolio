@@ -33,19 +33,33 @@ DBT_ENV = DBT_TARGET=$(if $(FLOCI),s3,local) LAKE_PATH=$(if $(FLOCI),$(LAKE_URL)
 	DBT_SEND_ANONYMOUS_USAGE_STATS=false
 TF_LOCAL := platform/terraform/envs/local
 
+# Real AWS (the cloud window). No access keys: `make aws-login` signs the AWS CLI
+# in with your console login (browser, MFA) and Terraform borrows its
+# short-lived credentials through a second profile. Region is the project's
+# home Region, fixed when the account was created.
+AWS_REGION ?= us-east-2
+AWS_LOGIN_PROFILE ?= portfolio
+AWS_TF_PROFILE ?= portfolio-tf
+TF_AWS := platform/terraform/envs/aws
+TF_AWS_BOOTSTRAP := platform/terraform/envs/aws-bootstrap
+AWS_TF_ENV = AWS_PROFILE=$(AWS_TF_PROFILE) TF_VAR_region=$(AWS_REGION)
+
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
+.PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
 .PHONY: tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
 
 # Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
 CLUSTER ?= data-platform
-# kind, kubectl, helm and terraform are downloaded into the repository by `make tools`, at
-# these versions, and every target uses those copies first
+# kind, kubectl, helm, terraform and the AWS CLI are downloaded into the repository by
+# `make tools`, at these versions, and every target uses those copies first
 KIND_VERSION ?= v0.33.0
 KUBECTL_VERSION ?= v1.37.0
 HELM_VERSION ?= v4.3.2
 TERRAFORM_VERSION ?= v1.17.3
+# 2.32.0 or later is needed for `aws login`
+AWSCLI_VERSION ?= 2.43.4
 TOOLS_BIN := $(CURDIR)/.tools/bin
 # Called by full path: macOS ships make 3.81, which runs simple commands with
 # its original PATH and would miss tools added to it here.
@@ -53,6 +67,7 @@ KIND := $(TOOLS_BIN)/kind
 KUBECTL := $(TOOLS_BIN)/kubectl
 HELM := $(TOOLS_BIN)/helm
 TERRAFORM := $(TOOLS_BIN)/terraform
+AWS := $(TOOLS_BIN)/aws
 AIRFLOW_VERSION ?= 3.2.2
 AIRFLOW_CHART_VERSION ?= 1.22.0
 AIRFLOW_NS ?= airflow
@@ -60,7 +75,7 @@ AIRFLOW_NS ?= airflow
 AIRFLOW_IMAGE := retail-airflow:local-$(shell date +%Y%m%d%H%M%S)
 AIRFLOW_VENV := .venv-airflow
 
-setup: ## Create .venv (Python version in .python-version) and download kind, kubectl, helm and terraform
+setup: ## Create .venv (Python version in .python-version) and download kind, kubectl, helm, terraform and the AWS CLI
 	@command -v $(UV) >/dev/null 2>&1 || { \
 		echo "uv is not installed. On macOS: brew install uv"; \
 		echo "Other systems: https://docs.astral.sh/uv/getting-started/installation/"; \
@@ -147,6 +162,50 @@ infra-check: tools ## Check Terraform formatting and validate every environment 
 	$(TERRAFORM) fmt -check -recursive platform/terraform
 	$(TERRAFORM) -chdir=$(TF_LOCAL) init -input=false -backend=false -upgrade=false
 	$(TERRAFORM) -chdir=$(TF_LOCAL) validate
+	$(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) init -input=false -backend=false -upgrade=false
+	$(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) validate
+	$(TERRAFORM) -chdir=$(TF_AWS) init -input=false -backend=false -upgrade=false
+	$(TERRAFORM) -chdir=$(TF_AWS) validate
+
+# --- Real AWS ------------------------------------------------------------------------
+# Order: aws-login, then aws-bootstrap once, then aws-plan and aws-apply.
+# apply and destroy always stop for you to type "yes".
+
+aws-login: tools ## Sign the AWS CLI in with your console login (opens the browser) and set up Terraform's profile
+	$(AWS) login --profile $(AWS_LOGIN_PROFILE) --region $(AWS_REGION)
+	$(AWS) configure set region $(AWS_REGION) --profile $(AWS_TF_PROFILE)
+	$(AWS) configure set credential_process \
+		"$(AWS) configure export-credentials --profile $(AWS_LOGIN_PROFILE) --format process" \
+		--profile $(AWS_TF_PROFILE)
+	@$(MAKE) --no-print-directory aws-whoami
+
+aws-logout: ## Delete the cached AWS credentials on this machine
+	$(AWS) logout --profile $(AWS_LOGIN_PROFILE)
+
+aws-whoami: ## Show which AWS account and identity Terraform will use
+	@$(AWS) sts get-caller-identity --profile $(AWS_TF_PROFILE) --output table
+
+aws-bootstrap: tools ## Once: create the S3 bucket that keeps Terraform's state for the aws environment
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) init -input=false
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) apply -input=false
+
+# The state bucket's name holds the account ID, so the backend is set at init
+aws-init: tools
+	@bucket=$$($(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) output -raw state_bucket) || { \
+		echo "No state bucket yet: run make aws-bootstrap first"; exit 1; }; \
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) init -input=false -reconfigure \
+		-backend-config="bucket=$$bucket" -backend-config="region=$(AWS_REGION)"
+
+aws-plan: aws-init ## Show what Terraform would create or change on AWS (changes nothing)
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) plan -input=false
+
+aws-apply: aws-init ## Create or update the retail storage on AWS (asks for "yes" first)
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) apply -input=false
+
+# Two steps, each asking for "yes": lift the deletion protection, then delete
+aws-destroy: aws-init ## Delete the retail storage on AWS, with its data (asks for "yes" twice)
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) apply -input=false -var allow_destroy=true
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) destroy -input=false -var allow_destroy=true
 
 test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned with its constraints)
 	$(UV) venv -q --allow-existing --python 3.12 $(AIRFLOW_VENV)
@@ -154,9 +213,9 @@ test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned wit
 		--constraint https://raw.githubusercontent.com/apache/airflow/constraints-$(AIRFLOW_VERSION)/constraints-3.12.txt
 	$(AIRFLOW_VENV)/bin/pytest -q platform/airflow/tests
 
-tools: ## Download kind, kubectl, helm and terraform (pinned, checksums verified) into .tools/bin
+tools: ## Download kind, kubectl, helm, terraform and the AWS CLI (pinned, verified) into .tools/bin
 	@KIND_VERSION=$(KIND_VERSION) KUBECTL_VERSION=$(KUBECTL_VERSION) HELM_VERSION=$(HELM_VERSION) \
-		TERRAFORM_VERSION=$(TERRAFORM_VERSION) \
+		TERRAFORM_VERSION=$(TERRAFORM_VERSION) AWSCLI_VERSION=$(AWSCLI_VERSION) \
 		TOOLS_BIN=$(TOOLS_BIN) platform/scripts/install-tools.sh
 
 platform-check: tools ## Check that Docker is installed and running (kind, kubectl and helm come from make tools)
