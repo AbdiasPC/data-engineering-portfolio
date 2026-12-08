@@ -196,11 +196,21 @@ aws-init: tools
 	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) init -input=false -reconfigure \
 		-backend-config="bucket=$$bucket" -backend-config="region=$(AWS_REGION)"
 
-aws-plan: aws-init ## Show what Terraform would create or change on AWS (changes nothing)
-	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) plan -input=false
+# aws-plan saves the plan; aws-apply runs exactly that file, so what changes is
+# what you reviewed. Terraform refuses a saved plan if AWS or the state moved on
+# since; then plan again.
+TF_AWS_PLAN := aws.tfplan
 
-aws-apply: aws-init ## Create or update the retail storage on AWS (asks for "yes" first)
-	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) apply -input=false
+aws-plan: aws-init ## Show what Terraform would change on AWS and save that plan (changes nothing)
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) plan -input=false -out=$(TF_AWS_PLAN)
+	@echo "Plan saved. Review it above, then run make aws-apply to carry out exactly this plan."
+
+aws-apply: aws-init ## Carry out the plan saved by make aws-plan (shows it and asks for "yes" first)
+	@test -f $(TF_AWS)/$(TF_AWS_PLAN) || { echo "No saved plan: run make aws-plan first"; exit 1; }
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) show $(TF_AWS_PLAN)
+	@read -p "Apply exactly this plan? Only 'yes' will be accepted: " answer; [ "$$answer" = yes ] || { echo "Cancelled."; exit 1; }
+	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) apply -input=false $(TF_AWS_PLAN)
+	rm -f $(TF_AWS)/$(TF_AWS_PLAN)
 
 # Two steps, each asking for "yes": lift the deletion protection, then delete
 aws-destroy: aws-init ## Delete the retail storage on AWS, with its data (asks for "yes" twice)

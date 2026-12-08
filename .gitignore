@@ -234,6 +234,8 @@ data/
 .terraform/
 *.tfstate
 *.tfstate.*
+# Saved Terraform plans can hold resource values: never committed
+*.tfplan
 *.tfplan
 crash.log
 override.tf

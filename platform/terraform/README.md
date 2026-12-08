@@ -50,14 +50,14 @@ The account is a "Sign up for AWS (new)" project in `us-east-2`. Its access is s
 
 1. **`make aws-login`** runs `aws login`, which opens the browser. You sign in with the normal console login (AWS Builder ID and MFA) and pick the project. The AWS CLI then holds short-lived credentials and refreshes them for up to 12 hours. The target also writes a second profile, `portfolio-tf`, through which Terraform borrows those credentials (`credential_process`). It ends by showing the account and identity in use.
 2. **`make aws-bootstrap`** (once) creates the bucket for Terraform's state, `dep-tfstate-<account>-us-east-2`: versioned, encrypted, private, and protected from `destroy`.
-3. **`make aws-plan`**, then **`make aws-apply`**, create the same bucket, table and catalog as on Floci. The lake bucket is `retail-lake-<account>-us-east-2`, because bucket names are global. Apply always stops for you to type `yes`.
+3. **`make aws-plan`**, then **`make aws-apply`**, create the same bucket, table and catalog as on Floci. The lake bucket is `retail-lake-<account>-us-east-2`, because bucket names are global. The plan is saved to a file, and apply carries out exactly that file after showing it again and asking for `yes`. If anything changed in AWS or the state since the plan, Terraform refuses it and you plan again.
 
 | Command | What it does |
 |---|---|
 | `make aws-login` / `make aws-logout` | Sign the CLI in or out on this machine. |
 | `make aws-whoami` | The account and identity Terraform will use. |
-| `make aws-plan` | What would change on AWS; changes nothing. |
-| `make aws-apply` | Create or update, after you confirm. |
+| `make aws-plan` | What would change on AWS, saved as a plan; changes nothing. |
+| `make aws-apply` | Carry out exactly the saved plan, after you confirm. |
 | `make aws-destroy` | Lift the deletion protection, then delete everything, data included. Asks twice. |
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
