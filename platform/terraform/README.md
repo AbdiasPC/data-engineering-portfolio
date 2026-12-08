@@ -94,11 +94,11 @@ The source store (Postgres) and the dbt warehouse (DuckDB) stay on your machine;
 ### Querying gold with Athena
 
 ```bash
-make publish ON_AWS=1       # gold tables to s3://…/gold/<table>/ as Parquet, registered in Glue
+make publish ON_AWS=1       # silver and gold tables to s3://…/<layer>/<table>/ as Parquet, registered in Glue
 make athena-check ON_AWS=1  # the reconciliation totals, computed by Athena
 ```
 
-`make publish` copies every table in the warehouse's `gold` schema to the lake and creates or updates its table in the `retail_lake` Glue catalog, with the columns read from the warehouse each time. A column added to a dbt model therefore reaches Athena on the next publish. Terraform owns the catalog database and the Athena workgroup; the tables follow the dbt models, so the pipeline owns them.
+`make publish` copies every table in the warehouse's `silver` and `gold` schemas to the lake and creates or updates its table in the `retail_lake` Glue catalog, with the columns read from the warehouse each time. A column added to a dbt model therefore reaches Athena on the next publish. Terraform owns the catalog database and the Athena workgroup; the tables follow the dbt models, so the pipeline owns them.
 
 The `retail` workgroup controls cost: every query's results go to `retail-athena-results-<account>-us-east-2` and expire after 7 days, and Athena cancels any query that would scan more than 1 GB, about half a US cent. Users can't override these settings. Gold is a few MB, so a full scan of every table is far below the limit.
 

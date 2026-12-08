@@ -52,7 +52,7 @@ ATHENA_WORKGROUP ?= retail
 AWS_TF_ENV = $(if $(AWS_TF_PROFILE),AWS_PROFILE=$(AWS_TF_PROFILE)) TF_VAR_region=$(AWS_REGION)
 AWS_STATE_BUCKET ?=
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform publish athena-check floci-up floci-down
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract load-bronze compact ingest transform publish athena-check floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
@@ -141,25 +141,28 @@ backfill: ## Reset store and everything derived from it; load Olist history, kee
 clean: ## Remove the virtual environment and caches
 	rm -rf $(VENV) .pytest_cache .ruff_cache
 
-replay: ## Replay the next DAYS simulated days: store changes and clickstream (make replay DAYS=30)
-	$(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
+replay: ## Replay the next DAYS simulated days: store changes, and web events into the lake's raw zone
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
 		--database-url $(DATABASE_URL) --days $(DAYS) \
-		--clickstream-dir data/raw/clickstream --clickstream-scale $(CLICKSTREAM_SCALE)
+		--clickstream-lake $(LAKE_URL) --clickstream-scale $(CLICKSTREAM_SCALE)
 
-extract: ## Extract store changes since the last run into the bronze layer of the lake
+extract: ## Land store changes since the last run in the lake's raw zone (JSON Lines)
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.extract --database-url $(DATABASE_URL) \
 		--lake $(LAKE_URL) --state $(STATE_URL)
 
-compact: ## Compact raw clickstream files into bronze Parquet (only days that changed)
-	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.compact --raw file://data/raw/clickstream --lake $(LAKE_URL)
+load-bronze: ## Load landed store extracts from raw into bronze Parquet (runs bronze doesn't have yet)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.load_bronze --lake $(LAKE_URL)
 
-ingest: extract compact ## Extract the store and compact the clickstream into bronze
+compact: ## Compact raw web events into bronze Parquet (only days that changed)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.compact --raw $(LAKE_URL)/raw/clickstream --lake $(LAKE_URL)
+
+ingest: extract load-bronze compact ## Raw landing, then bronze: store extracts and web events
 
 transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
-publish: ## Copy gold to the lake as Parquet; on S3 also register the tables in the Glue catalog
+publish: ## Copy silver and gold to the lake as Parquet; on S3 also register them in the Glue catalog
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.publish --warehouse $(WAREHOUSE_PATH) \
 		--lake $(LAKE_URL) $(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
 

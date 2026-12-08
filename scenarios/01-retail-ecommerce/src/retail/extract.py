@@ -1,4 +1,4 @@
-"""Incremental extraction from the store database into the bronze layer.
+"""Incremental extraction from the store database into the lake's raw landing.
 
 Each run, per table:
 
@@ -11,16 +11,19 @@ Each run, per table:
    everything.
 3. **Read** changed rows in pages (keyset pagination on the watermark column
    and primary key), read-only and with a statement timeout.
-4. **Write** Parquet files plus a ``_manifest.json`` to
-   ``bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/``. Rows get
-   ``_run_id``, ``_extracted_at``, ``_wm_from``, ``_wm_to`` and ``_op``
-   (``D`` for soft-deleted rows, otherwise ``U``).
+4. **Land** the rows untouched, as gzipped JSON Lines, plus a
+   ``_manifest.json`` in
+   ``raw/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/``. The manifest
+   records the window, the row count and each file's column types, so the raw
+   files can be typed again later without asking the database.
 5. **Commit** the new watermark (``now - lag``) only after the manifest is
    written. A run that dies before that leaves files without a manifest,
    which downstream ignores, and the next run rereads the same window.
 
-Bronze is append-only and may hold the same row more than once (overlap,
-reruns); the silver layer deduplicates on primary key and watermark.
+``retail.load_bronze`` then turns each landed run into typed Parquet in
+bronze. Raw is the untouched copy: bronze can be rebuilt from it at any time
+without touching the store. Both are append-only and may hold the same row
+more than once (overlap, reruns); silver deduplicates.
 
 Run it from the command line::
 
@@ -29,6 +32,8 @@ Run it from the command line::
 """
 
 import argparse
+import base64
+import gzip
 import io
 import json
 import tomllib
@@ -45,7 +50,8 @@ from retail.lake import MissingInfrastructure, ObjectStore, open_store
 from retail.state import LockedError, WatermarkState, open_state
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-EXTRACTOR_VERSION = "1.0.0"
+EXTRACTOR_VERSION = "2.0.0"  # 2: lands raw JSON Lines; bronze is loaded from raw
+RAW = "raw/rds"
 
 
 @dataclass(frozen=True)
@@ -120,19 +126,22 @@ def _pages(conn: psycopg.Connection, cfg: TableConfig, wm_from: datetime, wm_to:
             return
 
 
-def _to_parquet(columns, rows, meta: dict) -> bytes:
-    df = pl.DataFrame(rows, schema=columns, orient="row", infer_schema_length=None)
-    deleted = pl.col("deleted_at").is_not_null() if "deleted_at" in columns else pl.lit(False)
-    df = df.with_columns(
-        pl.lit(meta["run_id"]).alias("_run_id"),
-        pl.lit(meta["extracted_at"]).alias("_extracted_at"),
-        pl.lit(meta["wm_from"]).alias("_wm_from"),
-        pl.lit(meta["wm_to"]).alias("_wm_to"),
-        pl.when(deleted).then(pl.lit("D")).otherwise(pl.lit("U")).alias("_op"),
-    )
+def _frame(columns, rows) -> pl.DataFrame:
+    return pl.DataFrame(rows, schema=columns, orient="row", infer_schema_length=None)
+
+
+def _to_jsonl_gz(df: pl.DataFrame) -> bytes:
+    """Rows as the database returned them: one JSON object per line, gzipped."""
+    text = io.BytesIO()
+    df.write_ndjson(text)
+    return gzip.compress(text.getvalue(), mtime=0)
+
+
+def encode_schema(df: pl.DataFrame) -> str:
+    """The column types, as an empty Arrow IPC file in base64, for the manifest."""
     buffer = io.BytesIO()
-    df.write_parquet(buffer, compression="zstd")
-    return buffer.getvalue()
+    df.head(0).write_ipc(buffer)
+    return base64.b64encode(buffer.getvalue()).decode()
 
 
 def extract_table(
@@ -156,19 +165,23 @@ def extract_table(
             now = conn.execute("SELECT now()").fetchone()[0]
         wm_to = now - cfg.lag
         wm_from = EPOCH if full or watermark is None else watermark - cfg.overlap
-        prefix = f"bronze/rds/{cfg.name}/ingest_date={now.date().isoformat()}/run_id={run_id}"
-        meta = {"run_id": run_id, "extracted_at": now, "wm_from": wm_from, "wm_to": wm_to}
+        prefix = f"{RAW}/{cfg.name}/ingest_date={now.date().isoformat()}/run_id={run_id}"
 
-        files, total, schema = [], 0, None
+        files, total, schema, types, size = [], 0, None, {}, 0
         with conn.transaction():
             conn.execute("SET TRANSACTION READ ONLY")
             conn.execute("SET LOCAL statement_timeout = '60s'")
             for columns, rows in _pages(conn, cfg, wm_from, wm_to):
-                name = f"part-{len(files):04d}.parquet"
-                lake.put(f"{prefix}/{name}", _to_parquet(columns, rows, meta))
+                name = f"part-{len(files):04d}.jsonl.gz"
+                df = _frame(columns, rows)
+                body = _to_jsonl_gz(df)
+                lake.put(f"{prefix}/{name}", body)
                 files.append(name)
                 total += len(rows)
+                size += len(body)
                 schema = columns
+                # per file: a page whose column is all null has no type yet
+                types[name] = encode_schema(df)
 
         manifest = {
             "run_id": run_id,
@@ -178,8 +191,11 @@ def extract_table(
             "wm_to": wm_to.isoformat(),
             "extracted_at": now.isoformat(),
             "row_count": total,
+            "bytes": size,
             "files": files,
             "columns": schema,
+            "schemas": types,
+            "format": "jsonl.gz",
             "extractor_version": EXTRACTOR_VERSION,
         }
         lake.put(f"{prefix}/_manifest.json", json.dumps(manifest, indent=2).encode())

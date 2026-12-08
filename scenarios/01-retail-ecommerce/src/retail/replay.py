@@ -17,8 +17,9 @@ Run it from the command line::
 
     python -m retail.replay --database-url postgresql://... --days 30
 
-Web events for the same days are written to ``data/raw/clickstream`` (see
-``retail.clickstream``).
+Web events for the same days land in the lake's raw zone,
+``<lake>/raw/clickstream`` (``--clickstream-lake``), or in a local folder
+(``--clickstream-dir``); see ``retail.clickstream``.
 """
 
 import argparse
@@ -37,7 +38,8 @@ import psycopg
 from desim import DayResult, SimClock, TruthLedger, simulate_day
 from retail.backfill import COLUMNS, to_store
 from retail.clickstream import FAULTS as CLICKSTREAM_FAULTS
-from retail.clickstream import Clickstream, FileSink
+from retail.clickstream import Clickstream, FileSink, StoreSink
+from retail.lake import ObjectStore, open_store
 from retail.olist import load_olist
 from retail.timeline import orders_as_of, shift_frames, status_events
 
@@ -236,13 +238,14 @@ def replay_days(
     olist: dict[str, pl.DataFrame],
     ledger: TruthLedger,
     days: int,
-    clickstream_dir: Path | None = None,
+    clickstream_dir: Path | ObjectStore | None = None,
     clickstream_scale: float = 1.0,
 ) -> list[ReplayDay]:
     """Replay up to ``days`` simulated days; stop early when the replay window ends.
 
     ``conn`` must be in autocommit mode, so each day commits on its own. With
-    ``clickstream_dir``, each day's web events are written there first: they're
+    ``clickstream_dir`` (a local folder, or a store opened at the lake's raw
+    landing), each day's web events are written there first: they're
     deterministic, so if the store transaction then fails, rerunning the day
     rewrites the same files.
     """
@@ -268,7 +271,11 @@ def replay_days(
         if clicks is not None:
             click_result = simulate_day(
                 clicks, day, base_seed=seed, ledger=ledger,
-                sink=FileSink(clickstream_dir), faults=CLICKSTREAM_FAULTS,
+                sink=(
+                    FileSink(clickstream_dir) if isinstance(clickstream_dir, Path)
+                    else StoreSink(clickstream_dir)
+                ),
+                faults=CLICKSTREAM_FAULTS,
             )  # fmt: skip
         with conn.transaction():
             locked = conn.execute(
@@ -299,6 +306,11 @@ def main(argv: list[str] | None = None) -> None:
         help="where to write web events; pass an empty string to skip the clickstream",
     )  # fmt: skip
     parser.add_argument(
+        "--clickstream-lake",
+        help="land web events in the lake's raw zone instead (file://… or s3://…); "
+        "they go under raw/clickstream/",
+    )
+    parser.add_argument(
         "--clickstream-scale", type=float, default=0.1,
         help="share of browsing sessions to generate (purchases are never sampled)",
     )  # fmt: skip
@@ -309,6 +321,8 @@ def main(argv: list[str] | None = None) -> None:
     )  # fmt: skip
     args = parser.parse_args(argv)
     click_dir = args.clickstream_dir if str(args.clickstream_dir) not in ("", ".") else None
+    if args.clickstream_lake:
+        click_dir = open_store(args.clickstream_lake.rstrip("/") + "/raw/clickstream")
 
     olist = load_olist(args.olist_dir)
     with psycopg.connect(args.database_url, autocommit=True) as conn:

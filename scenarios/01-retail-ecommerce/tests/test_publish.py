@@ -1,4 +1,4 @@
-"""Publishing gold: Parquet in the lake, tables in the Glue catalog."""
+"""Publishing silver and gold: Parquet in the lake, tables in the Glue catalog."""
 
 import io
 from decimal import Decimal
@@ -30,10 +30,12 @@ def warehouse(tmp_path):
         """
     )
     con.execute("CREATE TABLE gold.dim_date AS SELECT DATE '2026-09-01' AS day")
-    # a view and another schema are not published
-    con.execute("CREATE VIEW gold.v_orders AS SELECT * FROM gold.fact_order_items")
     con.execute("CREATE SCHEMA silver")
-    con.execute("CREATE TABLE silver.orders AS SELECT 1 AS x")
+    con.execute("CREATE TABLE silver.silver_orders AS SELECT 'o1' AS order_id")
+    # views and other schemas (dbt seeds) are not published
+    con.execute("CREATE VIEW gold.v_orders AS SELECT * FROM gold.fact_order_items")
+    con.execute("CREATE SCHEMA reference")
+    con.execute("CREATE TABLE reference.state_region AS SELECT 'SP' AS state")
     con.close()
     return path
 
@@ -61,8 +63,10 @@ def test_types_map_to_ones_athena_reads():
 def test_publishes_every_gold_table_to_a_local_lake(tmp_path, warehouse):
     store = LocalStore(tmp_path / "lake")
     published = publish(warehouse, store)
-    assert published == {"dim_date": 1, "fact_order_items": 2}
+    assert published == {"silver_orders": 1, "dim_date": 1, "fact_order_items": 2}
     assert store.list("gold/") == [table_key("dim_date"), table_key("fact_order_items")]
+    assert store.list("silver/") == [table_key("silver_orders", "silver")]
+    assert not store.list("reference/")
 
     frame = pl.read_parquet(io.BytesIO(store.get(table_key("fact_order_items"))))
     assert frame["order_id"].to_list() == ["o1", "o2"]
@@ -103,6 +107,9 @@ def test_registers_tables_in_glue_with_matching_columns(warehouse, aws):
         "wait": "string",
     }
     assert store.exists(table_key("fact_order_items"))
+    silver = glue.get_table(DatabaseName="retail_lake", Name="silver_orders")["Table"]
+    assert silver["StorageDescriptor"]["Location"] == "s3://lake/silver/silver_orders/"
+    assert silver["Parameters"]["layer"] == "silver"
 
 
 def test_a_second_publish_updates_the_catalog(warehouse, aws):

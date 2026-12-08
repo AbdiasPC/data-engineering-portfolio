@@ -1,14 +1,17 @@
-"""Publish gold to the lake, so engines other than DuckDB can query it.
+"""Publish silver and gold to the lake, so engines other than DuckDB can query them.
 
-dbt builds gold in the local DuckDB warehouse. This step copies every gold
-table to the lake as Parquet, one folder per table::
+dbt builds silver and gold in the local DuckDB warehouse, rebuilt from bronze
+on every run. This step copies every table of both layers to the lake as
+Parquet, one folder per table::
 
+    silver/silver_orders/silver_orders.parquet
     gold/fact_order_items/fact_order_items.parquet
     gold/bi_orders/bi_orders.parquet
     ...
 
 and, when the lake is on S3, registers each one in the Glue catalog. Athena
-(and Amazon Quick through Athena) then query them with plain SQL.
+then queries any of them with plain SQL. The lake ends up holding every
+layer: raw, bronze, silver and gold.
 
 Who owns what: Terraform creates the catalog database and the Athena
 workgroup (infrastructure). The tables come from dbt's models, so the pipeline
@@ -38,8 +41,7 @@ from botocore.exceptions import ClientError
 
 from retail.lake import MissingInfrastructure, ObjectStore, S3Store, open_store
 
-GOLD_SCHEMA = "gold"
-GOLD_PREFIX = "gold"
+LAYERS = ("silver", "gold")  # warehouse schema = folder in the lake
 
 _PARQUET_INPUT = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
 _PARQUET_OUTPUT = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat"
@@ -91,46 +93,48 @@ def to_column(name: str, duckdb_type: str) -> Column:
     return Column(name, duckdb_type, "string", "VARCHAR")
 
 
-def gold_tables(con: duckdb.DuckDBPyConnection) -> list[str]:
+def layer_tables(con: duckdb.DuckDBPyConnection, layer: str) -> list[str]:
     rows = con.execute(
         "SELECT table_name FROM information_schema.tables "
         "WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name",
-        [GOLD_SCHEMA],
+        [layer],
     ).fetchall()
     return [name for (name,) in rows]
 
 
-def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> list[Column]:
+def table_columns(con: duckdb.DuckDBPyConnection, table: str, layer: str = "gold") -> list[Column]:
     rows = con.execute(
         "SELECT column_name, data_type FROM information_schema.columns "
         "WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
-        [GOLD_SCHEMA, table],
+        [layer, table],
     ).fetchall()
     return [to_column(name, data_type) for name, data_type in rows]
 
 
-def export_table(con: duckdb.DuckDBPyConnection, table: str, columns: list[Column]) -> bytes:
-    """One gold table as a Parquet file (bytes), with types Athena can read."""
+def export_table(
+    con: duckdb.DuckDBPyConnection, table: str, columns: list[Column], layer: str = "gold"
+) -> bytes:
+    """One table as a Parquet file (bytes), with types Athena can read."""
     select = ", ".join(c.select_sql for c in columns)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"{table}.parquet"
         con.execute(
-            f'COPY (SELECT {select} FROM {GOLD_SCHEMA}."{table}") '
+            f'COPY (SELECT {select} FROM {layer}."{table}") '
             f"TO '{path}' (FORMAT parquet, COMPRESSION zstd)"
         )
         return path.read_bytes()
 
 
-def table_key(table: str) -> str:
-    return f"{GOLD_PREFIX}/{table}/{table}.parquet"
+def table_key(table: str, layer: str = "gold") -> str:
+    return f"{layer}/{table}/{table}.parquet"
 
 
-def glue_table_input(table: str, columns: list[Column], location: str) -> dict:
+def glue_table_input(table: str, columns: list[Column], location: str, layer: str = "gold") -> dict:
     return {
         "Name": table,
-        "Description": f"Gold table {table}, published from the dbt warehouse.",
+        "Description": f"{layer.capitalize()} table {table}, published from the dbt warehouse.",
         "TableType": "EXTERNAL_TABLE",
-        "Parameters": {"classification": "parquet", "managed_by": "retail.publish"},
+        "Parameters": {"classification": "parquet", "managed_by": "retail.publish", "layer": layer},
         "StorageDescriptor": {
             "Columns": [{"Name": c.name, "Type": c.glue_type} for c in columns],
             "Location": location,
@@ -169,9 +173,10 @@ def publish(
     catalog_database: str | None = None,
     glue=None,
 ) -> dict[str, int]:
-    """Copy every gold table to the lake and, on S3, register it in Glue.
+    """Copy every silver and gold table to the lake and, on S3, register it in Glue.
 
-    Returns the row count of each published table.
+    Returns the row count of each published table (names are unique across
+    layers: silver tables are named ``silver_*``).
     """
     on_s3 = isinstance(store, S3Store)
     if on_s3 and catalog_database:
@@ -180,22 +185,22 @@ def publish(
 
     con = duckdb.connect(str(warehouse), read_only=True)
     try:
-        tables = gold_tables(con)
-        if not tables:
-            raise RuntimeError(f"no tables in schema {GOLD_SCHEMA!r}: run the transform first")
+        tables = [(layer, t) for layer in LAYERS for t in layer_tables(con, layer)]
+        if not any(layer == "gold" for layer, _ in tables):
+            raise RuntimeError("no tables in schema 'gold': run the transform first")
         published = {}
-        for table in tables:
-            columns = table_columns(con, table)
-            store.put(table_key(table), export_table(con, table, columns))
-            rows = con.execute(f'SELECT count(*) FROM {GOLD_SCHEMA}."{table}"').fetchone()[0]
+        for layer, table in tables:
+            columns = table_columns(con, table, layer)
+            store.put(table_key(table, layer), export_table(con, table, columns, layer))
+            rows = con.execute(f'SELECT count(*) FROM {layer}."{table}"').fetchone()[0]
             published[table] = rows
             status = ""
             if on_s3 and catalog_database:
-                location = f"s3://{store.bucket}/{store._key(f'{GOLD_PREFIX}/{table}')}/"
+                location = f"s3://{store.bucket}/{store._key(f'{layer}/{table}')}/"
                 status = register_table(
-                    glue, catalog_database, glue_table_input(table, columns, location)
+                    glue, catalog_database, glue_table_input(table, columns, location, layer)
                 )
-            print(f"{table}: {rows} rows{f', catalog table {status}' if status else ''}")
+            print(f"{layer}.{table}: {rows} rows{f', catalog table {status}' if status else ''}")
         return published
     finally:
         con.close()
@@ -216,7 +221,7 @@ def main() -> None:
         tables = publish(args.warehouse, store, args.catalog_database)
     except MissingInfrastructure as error:
         raise SystemExit(f"Missing infrastructure: {error}") from None
-    print(f"Published {len(tables)} gold tables to {store.url}/{GOLD_PREFIX}/")
+    print(f"Published {len(tables)} silver and gold tables to {store.url}/")
 
 
 if __name__ == "__main__":

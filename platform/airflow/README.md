@@ -3,20 +3,21 @@
 Airflow 3 runs the retail pipeline on a schedule, inside a Kubernetes cluster on your laptop. Each DAG run is **one simulated day**, carried end to end:
 
 ```
-replay_day ─▶ wait_for_lag ─┬─▶ extract_store ───────┬─▶ build_warehouse ─▶ publish_gold
-                            └─▶ compact_clickstream ─┘
+replay_day ─▶ wait_for_lag ─┬─▶ extract_store ─▶ load_bronze ─┬─▶ build_warehouse ─▶ publish_silver_gold
+                            └─▶ compact_clickstream ──────────┘
 ```
 
 | Task | What it does |
 |---|---|
-| `replay_day` | Writes the next simulated day into the store database and the raw clickstream. When the replay window is over, the run is **skipped**, not failed. |
+| `replay_day` | Writes the next simulated day into the store database, and lands its web events in the lake's raw zone. When the replay window is over, the run is **skipped**, not failed. |
 | `wait_for_lag` | Waits out the extraction's 30-second safety lag, so the day's last writes are in this run. |
-| `extract_store` | Copies store changes since the last watermark into bronze. |
-| `compact_clickstream` | Turns raw event files into bronze Parquet. Runs in parallel with the extraction. |
+| `extract_store` | Lands store changes since the last watermark in raw, as untouched JSON Lines. |
+| `load_bronze` | Types each landed run into bronze Parquet. |
+| `compact_clickstream` | Turns raw web events into bronze Parquet, in parallel with the store's branch. |
 | `build_warehouse` | `dbt build`: silver and gold, with all their tests. A failed test fails the run. |
-| `publish_gold` | Copies gold to the lake as Parquet and, on S3, updates the Glue tables Athena reads. Runs only after every test has passed. |
+| `publish_silver_gold` | Copies silver and gold to the lake as Parquet and, on S3, updates the Glue tables Athena reads. Runs only after every test has passed. |
 
-Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its manifest; dbt rebuilds from bronze; publishing overwrites each table's single file. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.
+Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its raw manifest; bronze loads each landed run once; dbt rebuilds from bronze; publishing overwrites each table's single file. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.
 
 ## Run it
 
@@ -48,7 +49,7 @@ make airflow-trigger        # run the next simulated day now
 
 - **Airflow's own session.** Airflow signs in with its own `aws login` session, stored in `data/aws/` (git-ignored). The cluster already shares that folder. Your `~/.aws` never enters the cluster, and there are no access keys.
 - **How tasks use it.** boto3 steps (extract, compact, publish) read the session directly and refresh it as needed. `dbt` reads S3 through DuckDB, which only takes keys, so that task first loads the session's short-lived keys into its own environment (`python -m retail.awscreds`). They are never written to a log.
-- **The source stays local.** The store database is still the local Postgres, and the warehouse file is local. Only the lake, the watermarks and the catalog are on AWS, so the dashboards on Athena (`make bi-up ON_AWS=1`) show each new day after the run's `publish_gold`.
+- **The source stays local.** The store database is still the local Postgres, and the warehouse file is local. Only the lake, the watermarks and the catalog are on AWS, so the dashboards on Athena (`make bi-up ON_AWS=1`) show each new day after the run's `publish_silver_gold`.
 - **The session lasts up to 12 hours.** After that, runs fail with an expired-token error. Run `make airflow-aws-login` again: no redeploy is needed, and failed runs can be cleared and re-run from the UI.
 - **Back to the local lake:** run `make airflow-up`, without `ON_AWS`.
 

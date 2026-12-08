@@ -235,6 +235,20 @@ def test_sessions_are_not_written_as_events(shop, tmp_path):
     assert list(tmp_path.rglob("*")) == []
 
 
+def test_lake_landing_gets_the_same_files_as_a_folder(shop, tmp_path):
+    """StoreSink lands in the lake's raw zone exactly what FileSink writes locally."""
+    from retail.clickstream import StoreSink
+    from retail.lake import LocalStore
+
+    folder, lake = tmp_path / "folder", LocalStore(tmp_path / "lake" / "raw" / "clickstream")
+    for sink in (FileSink(folder), StoreSink(lake)):
+        simulate_day(Clickstream(shop), DAY, base_seed=1, ledger=TruthLedger(tmp_path / "l"),
+                     sink=sink, faults=FAULTS)  # fmt: skip
+    local = {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*.json.gz")}
+    landed = {k: lake.get(k) for k in lake.list()}
+    assert local and local == landed
+
+
 def test_memory_sink_gets_all_events_without_faults(shop):
     sink = MemorySink()
     result = simulate_day(Clickstream(shop), DAY, base_seed=1,

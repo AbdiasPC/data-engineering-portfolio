@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import threading
@@ -14,6 +15,7 @@ from desim import TruthLedger
 from retail.backfill import run
 from retail.extract import TableConfig, extract_all, extract_table, load_config
 from retail.lake import LocalStore, MissingInfrastructure, S3Store, open_store
+from retail.load_bronze import load_all, load_run
 from retail.replay import replay_days
 from retail.state import DynamoState, LocalState, LockedError, OwnershipError, open_state
 
@@ -208,12 +210,16 @@ def config(**overrides):
 
 
 def read_run(lake, prefix) -> tuple[dict, pl.DataFrame | None]:
+    """A run as bronze holds it: a raw prefix is loaded into bronze first."""
+    if prefix.startswith("raw/"):
+        prefix = load_run(lake, prefix).prefix
     manifest = json.loads(lake.get(f"{prefix}/_manifest.json"))
     frames = [pl.read_parquet(io.BytesIO(lake.get(f"{prefix}/{f}"))) for f in manifest["files"]]
     return manifest, (pl.concat(frames) if frames else None)
 
 
 def bronze_keys(lake, table, key="order_id"):
+    load_all(lake)
     keys = set()
     for path in lake.list(f"bronze/rds/{table}/"):
         if path.endswith("_manifest.json"):
@@ -349,3 +355,61 @@ def test_extraction_works_on_s3_and_dynamodb(conn, aws):
 def test_unknown_tables_are_rejected(conn, lake, local_state):
     with pytest.raises(ValueError):
         extract_all(conn, local_state, lake, tables=["nope"])
+
+
+@pytest.mark.postgres
+def test_raw_is_untouched_json_lines_with_types_in_the_manifest(conn, lake, local_state):
+    result = extract_all(conn, local_state, lake, tables=["orders"], config=config())[0]
+    assert result.prefix.startswith("raw/rds/orders/")
+    manifest = json.loads(lake.get(f"{result.prefix}/_manifest.json"))
+    assert manifest["format"] == "jsonl.gz" and manifest["files"] == ["part-0000.jsonl.gz"]
+    lines = gzip.decompress(lake.get(f"{result.prefix}/part-0000.jsonl.gz")).splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert {r["order_id"] for r in rows} == {"o1", "o2"}
+    assert "_run_id" not in rows[0]  # raw holds the store's columns only
+    assert not lake.list("bronze/")  # bronze is a separate step
+
+
+@pytest.mark.postgres
+def test_bronze_types_match_the_store(conn, lake, local_state):
+    """Raw JSON goes back to the exact types Postgres returned: decimals, time zones, nulls."""
+    result = extract_all(conn, local_state, lake, tables=["order_items"], config=config())[0]
+    _, df = read_run(lake, result.prefix)
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM shop.order_items ORDER BY order_id, order_item_id")
+        columns = [d.name for d in cur.description]
+        expected = pl.DataFrame(cur.fetchall(), schema=columns, orient="row",
+                                infer_schema_length=None)  # fmt: skip
+    got = df.drop("_run_id", "_extracted_at", "_wm_from", "_wm_to", "_op").sort(
+        "order_id", "order_item_id"
+    )
+    assert got.schema == expected.schema
+    assert got.equals(expected)
+
+
+@pytest.mark.postgres
+def test_loading_bronze_is_idempotent_and_rebuildable_from_raw(conn, lake, local_state):
+    extract_all(conn, local_state, lake, config=config())
+    first = load_all(lake)
+    assert first and all(r.status == "loaded" for r in first)
+    assert all(r.status == "already loaded" for r in load_all(lake))
+
+    for key in lake.list("bronze/rds/"):  # lose bronze entirely
+        lake.delete(key)
+    rebuilt = load_all(lake)  # no database needed
+    assert [(r.table, r.rows) for r in rebuilt] == [(r.table, r.rows) for r in first]
+
+
+@pytest.mark.postgres
+def test_a_crash_mid_load_is_redone_next_time(conn, lake, local_state):
+    result = extract_all(conn, local_state, lake, tables=["orders"], config=config())[0]
+
+    class Flaky(LocalStore):
+        def put(self, key, data):
+            if key.startswith("bronze/") and key.endswith("_manifest.json"):
+                raise OSError("disk full")
+            super().put(key, data)
+
+    with pytest.raises(OSError):
+        load_run(Flaky(lake.root), result.prefix)
+    assert load_run(lake, result.prefix).status == "loaded"
