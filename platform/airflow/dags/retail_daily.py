@@ -50,6 +50,10 @@ LAKE_URL = os.environ.get("RETAIL_LAKE_URL", f"file://{DATA}/lake")
 STATE_URL = os.environ.get("RETAIL_STATE_URL", f"file://{DATA}/state")
 ON_S3 = LAKE_URL.startswith("s3://")
 CATALOG = os.environ.get("RETAIL_CATALOG_DATABASE", "retail_lake")  # Glue, S3 lakes only
+# DuckDB (dbt) reads S3 with keys only: on an S3 lake the task loads the current
+# session's short-lived keys into its own environment first. boto3 steps read
+# the session (AWS_PROFILE) directly.
+LOAD_KEYS = f'eval "$({BIN}/python -m retail.awscreds)" && ' if ON_S3 else ""
 
 # The connection string is read by the shell at run time, never rendered into
 # the task's command, so the password doesn't show up in the Airflow UI.
@@ -100,7 +104,7 @@ with DAG(
     build_warehouse = BashOperator(
         task_id="build_warehouse",
         bash_command=(
-            f"mkdir -p {DATA}/warehouse && "
+            f"mkdir -p {DATA}/warehouse && {LOAD_KEYS}"
             f"{BIN}/dbt build --project-dir {DBT_DIR} --profiles-dir {DBT_DIR}"
         ),
         env={

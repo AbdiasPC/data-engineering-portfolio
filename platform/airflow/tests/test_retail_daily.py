@@ -111,3 +111,19 @@ def test_the_same_dag_runs_on_s3(monkeypatch):
     assert "--lake s3://retail-lake" in dag.get_task("compact_clickstream").bash_command
     env = dag.get_task("build_warehouse").env
     assert env["DBT_TARGET"] == "s3" and env["LAKE_PATH"] == "s3://retail-lake"
+
+
+def test_on_an_s3_lake_dbt_gets_keys_and_gold_is_cataloged(monkeypatch):
+    """DuckDB reads S3 only with keys: the dbt task loads the session's first."""
+    monkeypatch.setenv("RETAIL_LAKE_URL", "s3://retail-lake-123456789012-us-east-2")
+    monkeypatch.setenv("RETAIL_STATE_URL", "dynamodb://etl_control")
+    bag = DagBag(dag_folder=str(AIRFLOW_DIR / "dags"), include_examples=False)
+    dag = bag.dags["retail_daily"]
+    build = dag.get_task("build_warehouse")
+    assert 'eval "$(' in build.bash_command and "retail.awscreds" in build.bash_command
+    assert build.env["DBT_TARGET"] == "s3"
+    assert "--catalog-database retail_lake" in dag.get_task("publish_gold").bash_command
+
+
+def test_a_local_lake_needs_no_keys(dag):
+    assert "retail.awscreds" not in dag.get_task("build_warehouse").bash_command

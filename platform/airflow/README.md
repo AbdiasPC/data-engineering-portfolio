@@ -35,6 +35,23 @@ Once unpaused, the DAG also runs on its own every hour (`RETAIL_SCHEDULE` in `va
 
 To stop: `make airflow-down` removes Airflow, `make cluster-down` removes the cluster. Your `data/` folder is kept either way.
 
+### On the AWS lake
+
+The same DAG can write to the real lake on AWS (the bucket, table and catalog from `make aws-apply`), on its hourly schedule:
+
+```bash
+make aws-login              # your own session, used to look up the account
+make airflow-aws-login      # Airflow's session: browser sign-in, pick the project
+make airflow-up ON_AWS=1    # redeploy with the S3 lake, the DynamoDB state and the Glue catalog
+make airflow-trigger        # run the next simulated day now
+```
+
+- **Airflow's own session.** Airflow signs in with its own `aws login` session, stored in `data/aws/` (git-ignored). The cluster already shares that folder. Your `~/.aws` never enters the cluster, and there are no access keys.
+- **How tasks use it.** boto3 steps (extract, compact, publish) read the session directly and refresh it as needed. `dbt` reads S3 through DuckDB, which only takes keys, so that task first loads the session's short-lived keys into its own environment (`python -m retail.awscreds`). They are never written to a log.
+- **The source stays local.** The store database is still the local Postgres, and the warehouse file is local. Only the lake, the watermarks and the catalog are on AWS, so the dashboards on Athena (`make bi-up ON_AWS=1`) show each new day after the run's `publish_gold`.
+- **The session lasts up to 12 hours.** After that, runs fail with an expired-token error. Run `make airflow-aws-login` again: no redeploy is needed, and failed runs can be cleared and re-run from the UI.
+- **Back to the local lake:** run `make airflow-up`, without `ON_AWS`.
+
 ## How it fits together
 
 - **Image** (`Dockerfile`): the official Airflow image plus the pipeline code, the dbt project and the DAGs. The pipeline has its own virtualenv (`/opt/pipeline`), separate from Airflow's, so dbt, Polars and Airflow never have to agree on dependency versions. The image is loaded straight into the cluster; no registry.
