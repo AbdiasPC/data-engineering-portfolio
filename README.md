@@ -8,7 +8,7 @@ Each project starts from a business problem, not a tool. A shared simulator gene
 
 | # | Project | Market | Business problem | Status |
 |---|---|---|---|---|
-| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Built locally and on AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)); CI against AWS next |
+| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Built locally and on AWS, with CI against AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)) |
 | 02 | [Payments settlement](scenarios/02-payments-settlement/) | Payments / financial services | Reconcile every sale to a payout; catch fee leakage and chargebacks | Planned |
 | 03 | [SaaS revenue](scenarios/03-saas-revenue/) | B2B software | Recurring revenue movements and how long it takes to earn back acquisition cost | Planned |
 | 04 | [Streaming engagement](scenarios/04-streaming-engagement/) | Streaming media | Spot falling engagement before subscribers cancel | Planned |
@@ -61,6 +61,7 @@ I built this portfolio with [Claude](https://claude.com) as an AI pair programme
   - The new AWS sign-up has no root user, so the usual setup advice didn't apply. Access was redesigned around `aws login`.
   - The AWS CLI installer for macOS failed its signature check, because Amazon signs it under a different company name. The check now uses Amazon's Apple team ID.
   - The dashboards couldn't sign in to Athena until a missing AWS library was added to the Superset image.
+  - GitHub Actions couldn't sign in to AWS, because GitHub now names new repositories by numeric ID in its OIDC tokens. The trust policy was rewritten to match.
   - I checked the cloud results against the local ones: GMV, net revenue, orders, on-time rate and sessions match to the cent, and all 33 dashboard charts run on Athena.
 
 Commits made with the AI's help say so in their `Co-Authored-By` line.

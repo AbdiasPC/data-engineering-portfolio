@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** pipeline, dashboards and the AWS window done; CI against AWS next. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
+**Status:** pipeline, dashboards, the AWS window and CI against AWS done. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
 
 ## Business problem
 
@@ -50,7 +50,7 @@ All AWS resources come from Terraform; Airflow runs the same steps on a schedule
 | Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
 | BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
 | Cloud window ([case study](#on-aws-case-study)) | The lake, state, catalog and Athena on real AWS, built by Terraform; the dashboards run on Athena and match local to the cent. Redshift and Amazon Quick were evaluated and left out, with the reasons | Done |
-| CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Next |
+| CI against AWS ([`platform/terraform`](../../platform/terraform/README.md#terraform-from-ci-with-no-stored-keys)) | Terraform plan on every pull request; on merge, a saved plan applied after approval. Signed in through OIDC, so GitHub stores no AWS key | Done |
 
 ## Run it locally
 
@@ -263,6 +263,7 @@ The middle column is the warehouse rebuilt from the S3 lake; the last is Superse
 - State lives in a versioned S3 bucket with a lock file.
 - The DynamoDB table has deletion protection, and destroying it takes two separate confirmations.
 - A plan after the apply showed no drift.
+- The same plans run from GitHub Actions: a read-only role on pull requests, and an apply role that only an approved job in the `aws` environment can use. Both sign in through OIDC, so no AWS key is stored in GitHub.
 
 **Who owns what.** Terraform owns infrastructure: the buckets, the table, the catalog database and the Athena workgroup. The pipeline owns the Glue *tables*, because they follow the dbt models; a new column in a model reaches Athena on the next publish without a Terraform change.
 
@@ -301,6 +302,7 @@ Running every step on a real account surfaced problems that tests and the emulat
 
 - **The new AWS sign-up has no root user and no IAM console users.** The account belongs to an AWS Builder ID (MFA lives there), and programmatic access comes from `aws login`. The access design above follows from that.
 - **The AWS CLI package for macOS was refused by its own signature check.** Amazon signs it as "AMZN Mobile LLC". The check now matches Amazon's Apple team ID, which can't be reissued to anyone else, and requires Apple notarization.
+- **GitHub Actions couldn't assume its AWS role.** Repositories created after July 2026 get OIDC tokens that name them with permanent numeric IDs (`owner@id/repo@id`), and the trust policy expected names only. It now uses the ID form, which also stops a future repository with the same name from matching.
 - **Superset couldn't use the login session** until boto3's `crt` extra was added. The image build now fails if that library is missing, instead of 33 charts failing later.
 
 ### Run it on AWS
