@@ -91,9 +91,10 @@ fi
 
 # The AWS CLI publishes no checksums: Linux zips carry a PGP signature from the
 # AWS CLI team (key kept in keys/, its fingerprint pinned here), and the macOS
-# package is signed by Amazon and notarized by Apple. It installs into
+# package is signed with Amazon's Apple developer ID and notarized by Apple. It installs into
 # .tools/aws-cli with a link in $DEST, never system-wide.
 AWSCLI_FINGERPRINT=FB5DB77FD5C118B80511ADA8A6310ACC4672475C
+AWSCLI_APPLE_TEAM=94KV3E626L
 aws_home="$(dirname "$DEST")/aws-cli"
 if current aws "aws-cli/$AWSCLI_VERSION " --version; then
   echo "aws-cli $AWSCLI_VERSION already installed"
@@ -104,8 +105,11 @@ else
     pkg="$tmp/AWSCLIV2.pkg"
     curl -fsSL --retry 3 -o "$pkg" "https://awscli.amazonaws.com/AWSCLIV2-$AWSCLI_VERSION.pkg"
     signature=$(pkgutil --check-signature "$pkg" || true)
-    if ! grep -q "Developer ID Installer: Amazon.com Services LLC" <<<"$signature" \
-      || ! grep -q "signed by a developer certificate issued by Apple" <<<"$signature"; then
+    # Match Amazon's Apple team ID: the company name on the certificate varies
+    # (AMZN Mobile LLC today), the team ID doesn't
+    if ! grep -qE "Developer ID Installer: .*\($AWSCLI_APPLE_TEAM\)" <<<"$signature" \
+      || ! grep -q "signed by a developer certificate issued by Apple" <<<"$signature" \
+      || ! grep -q "Notarization: trusted by the Apple notary service" <<<"$signature"; then
       echo "The AWS CLI package isn't signed by Amazon:" >&2
       echo "$signature" >&2
       exit 1
