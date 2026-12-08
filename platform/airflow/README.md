@@ -3,7 +3,7 @@
 Airflow 3 runs the retail pipeline on a schedule, inside a Kubernetes cluster on your laptop. Each DAG run is **one simulated day**, carried end to end:
 
 ```
-replay_day ─▶ wait_for_lag ─┬─▶ extract_store ───────┬─▶ build_warehouse
+replay_day ─▶ wait_for_lag ─┬─▶ extract_store ───────┬─▶ build_warehouse ─▶ publish_gold
                             └─▶ compact_clickstream ─┘
 ```
 
@@ -14,8 +14,9 @@ replay_day ─▶ wait_for_lag ─┬─▶ extract_store ───────�
 | `extract_store` | Copies store changes since the last watermark into bronze. |
 | `compact_clickstream` | Turns raw event files into bronze Parquet. Runs in parallel with the extraction. |
 | `build_warehouse` | `dbt build`: silver and gold, with all their tests. A failed test fails the run. |
+| `publish_gold` | Copies gold to the lake as Parquet and, on S3, updates the Glue tables Athena reads. Runs only after every test has passed. |
 
-Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its manifest; dbt rebuilds from bronze. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.
+Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its manifest; dbt rebuilds from bronze; publishing overwrites each table's single file. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.
 
 ## Run it
 

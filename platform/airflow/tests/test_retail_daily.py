@@ -31,7 +31,15 @@ def test_the_pipeline_runs_in_order(dag):
         "extract_store": {"wait_for_lag"},
         "compact_clickstream": {"wait_for_lag"},
         "build_warehouse": {"extract_store", "compact_clickstream"},
+        "publish_gold": {"build_warehouse"},
     }
+
+
+def test_gold_is_published_only_from_the_tested_warehouse(dag):
+    publish = dag.get_task("publish_gold")
+    assert publish.upstream_task_ids == {"build_warehouse"}  # after every dbt test
+    assert "retail.publish" in publish.bash_command
+    assert "--catalog-database" not in publish.bash_command  # folder lake: no Glue
 
 
 def test_one_simulated_day_at_a_time(dag):

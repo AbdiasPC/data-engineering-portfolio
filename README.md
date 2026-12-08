@@ -8,7 +8,7 @@ Each project starts from a business problem, not a tool. A shared simulator gene
 
 | # | Project | Market | Business problem | Status |
 |---|---|---|---|---|
-| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | In progress |
+| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Built locally and on AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)); CI against AWS next |
 | 02 | [Payments settlement](scenarios/02-payments-settlement/) | Payments / financial services | Reconcile every sale to a payout; catch fee leakage and chargebacks | Planned |
 | 03 | [SaaS revenue](scenarios/03-saas-revenue/) | B2B software | Recurring revenue movements and how long it takes to earn back acquisition cost | Planned |
 | 04 | [Streaming engagement](scenarios/04-streaming-engagement/) | Streaming media | Spot falling engagement before subscribers cancel | Planned |
@@ -39,10 +39,15 @@ I built this portfolio with [Claude](https://claude.com) as an AI pair programme
 **What I decided**
 
 - **The problem and the scope.** I started from a real job description in retail e-commerce, then widened it into five scenarios in different markets, so the portfolio covers different data engineering approaches (batch, files, APIs, streaming, IoT) and not just one ETL.
-- **The constraints.** Local first and free to run, with an AWS emulator instead of a cloud account. No manual AWS setup and no access keys: every resource is created automatically. Terraform for infrastructure.
+- **The constraints.** Local first and free to run, with an AWS emulator for development, then a time-boxed window on a real AWS account. No access keys and no resources created by hand: Terraform creates everything, and people sign in with `aws login`.
 - **The simulation.** A 90-day daily replay on top of the real Olist dataset, so the pipelines and dashboards run every day as if the data were live. I chose to keep Olist's real dates instead of building a holiday calendar.
 - **The business definitions.** Report both GMV (demand) and net revenue (what the business keeps), each clearly defined, instead of picking one.
 - **The ownership boundaries.** The store database isn't partitioned, because operational databases belong to the application team, not to data engineering.
+- **The cloud choices.** For each AWS piece I asked what it adds and what it costs, then chose:
+  - Superset on Athena over Amazon Quick, after seeing that Quick's dashboards cost about $290 a month on this account.
+  - No Redshift, written up as a design note with the signals that would justify it, instead of a demo that shows a tool without a need for it.
+  - Plans saved and applied as reviewed, the way an infrastructure team works.
+  - GitHub secret scanning and push protection turned on before any infrastructure was created on AWS.
 - **The next questions.** Asking where voucher money comes from led to an analysis of the real data (most vouchers look like customer compensation, not campaigns) and to voucher spend in the gold layer. Asking which order metrics were missing added who caused a late delivery (seller or carrier), promise accuracy and distance.
 
 **What I verified**
@@ -52,6 +57,11 @@ I built this portfolio with [Claude](https://claude.com) as an AI pair programme
   - Olist's orders almost stop in September 2018, which would have left the last weeks of the replay empty. The replay now ends at the last busy day.
   - The silver layer failed its relationship tests on real data: items and payments without their orders. The cause was each table cutting its extraction at a slightly different moment, and the fix was one shared cutoff per run.
   - Setup failed on my Mac (wrong Python version, a missing Kaggle dependency). Both are now fixed in the repository, so `make setup` works on a clean machine.
+- I set up and secured the AWS account myself (MFA, budget) and ran every cloud step from my own terminal. That's where the cloud problems surfaced:
+  - The new AWS sign-up has no root user, so the usual setup advice didn't apply. Access was redesigned around `aws login`.
+  - The AWS CLI installer for macOS failed its signature check, because Amazon signs it under a different company name. The check now uses Amazon's Apple team ID.
+  - The dashboards couldn't sign in to Athena until a missing AWS library was added to the Superset image.
+  - I checked the cloud results against the local ones: GMV, net revenue, orders, on-time rate and sessions match to the cent, and all 33 dashboard charts run on Athena.
 
 Commits made with the AI's help say so in their `Co-Authored-By` line.
 
