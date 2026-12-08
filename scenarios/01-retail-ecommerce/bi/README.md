@@ -35,7 +35,23 @@ make bi-check    # run every chart through Superset and print the headline numbe
 make bi-down     # stop Superset (dashboards and users stay in data/superset)
 ```
 
-Nothing to install besides Docker: Superset runs from the official image, plus the DuckDB driver.
+Nothing to install besides Docker: Superset runs from the official image, plus the DuckDB and Athena drivers.
+
+### On AWS: the same dashboards through Athena
+
+```bash
+make publish ON_AWS=1   # gold to the lake as Parquet, tables in the Glue catalog
+make bi-up ON_AWS=1     # same dashboards, reading gold through Athena
+make bi-check           # every chart, now answered by Athena
+```
+
+Only the connection changes. Charts, measures and filters are the same files, and the database keeps its id, so switching back and forth re-points the existing dashboards instead of copying them. Superset uses your `aws login` session: `~/.aws` is shared with the container, and boto3 refreshes the short-lived credentials like the CLI does, for up to 12 hours. After that, run `make aws-login` again.
+
+Every query runs in the `retail` workgroup, so the 1 GB scan limit and the expiring results bucket apply. Gold is a few MB, so a full dashboard costs a fraction of a cent.
+
+The ratio measures cast their numerator to `DOUBLE`, because Athena (Trino) divides integers as integers and keeps a decimal's scale. Without the cast, an on-time share of 0.92 would come out as 0 or 0.9. The same SQL gives the same numbers on DuckDB and on Athena.
+
+Amazon Quick isn't used. On this account's plan, Quick Free and Plus don't include dashboards; building them needs Quick Enterprise ($40 per user per month plus a $250 per account per month fee). Superset on Athena shows the same pattern, a BI tool over the lake through its SQL engine, at almost no cost.
 
 ## How it's built
 
