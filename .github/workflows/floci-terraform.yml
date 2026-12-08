@@ -84,6 +84,7 @@ jobs:
           sleep 35  # the extraction's safety lag
           make ingest FLOCI=1 BIN="$BIN_DIR"
           make transform FLOCI=1 BIN="$BIN_DIR"
+          make publish FLOCI=1 BIN="$BIN_DIR"
 
       - name: Check the lake, the state and the warehouse
         run: |
@@ -101,6 +102,12 @@ jobs:
           orders = con.execute("SELECT count(*) FROM gold.fact_order_fulfillment").fetchone()[0]
           print(f"{len(keys)} objects in the lake, {len(items)} watermarks, {orders} orders in gold")
           assert orders == 5
+          gold = [k for k in keys if k.startswith("gold/")]
+          assert "gold/fact_order_items/fact_order_items.parquet" in gold, gold
+          tables = boto3.client("glue", **aws).get_tables(DatabaseName="retail_lake")["TableList"]
+          names = {t["Name"] for t in tables}
+          assert {"fact_order_items", "bi_orders"} <= names, names
+          print(f"{len(gold)} gold files published, {len(names)} tables in the catalog")
           PY
 
       - name: Terraform still matches what exists (no drift)

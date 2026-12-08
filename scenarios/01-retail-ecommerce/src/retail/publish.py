@@ -1,0 +1,223 @@
+"""Publish gold to the lake, so engines other than DuckDB can query it.
+
+dbt builds gold in the local DuckDB warehouse. This step copies every gold
+table to the lake as Parquet, one folder per table::
+
+    gold/fact_order_items/fact_order_items.parquet
+    gold/bi_orders/bi_orders.parquet
+    ...
+
+and, when the lake is on S3, registers each one in the Glue catalog. Athena
+(and Amazon Quick through Athena) then query them with plain SQL.
+
+Who owns what: Terraform creates the catalog database and the Athena
+workgroup (infrastructure). The tables come from dbt's models, so the pipeline
+writes them here, with columns taken from the warehouse every run; a column
+added to a dbt model reaches Athena on the next publish.
+
+Types are converted to ones Athena reads from Parquet: 128-bit integers
+become ``bigint``, timestamps with a time zone become UTC timestamps, and
+anything without a Glue equivalent (intervals, lists) becomes text.
+
+Run it from the command line::
+
+    python -m retail.publish --warehouse data/warehouse/retail.duckdb \\
+        --lake s3://retail-lake-<account>-<region> --catalog-database retail_lake
+"""
+
+import argparse
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import boto3
+import duckdb
+from botocore.exceptions import ClientError
+
+from retail.lake import MissingInfrastructure, ObjectStore, S3Store, open_store
+
+GOLD_SCHEMA = "gold"
+GOLD_PREFIX = "gold"
+
+_PARQUET_INPUT = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+_PARQUET_OUTPUT = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat"
+_PARQUET_SERDE = "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"
+
+# DuckDB type -> (Glue type, cast applied on export or None)
+_SIMPLE_TYPES = {
+    "BOOLEAN": ("boolean", None),
+    "TINYINT": ("tinyint", None),
+    "SMALLINT": ("smallint", None),
+    "INTEGER": ("int", None),
+    "BIGINT": ("bigint", None),
+    "HUGEINT": ("bigint", "BIGINT"),
+    "UTINYINT": ("smallint", "SMALLINT"),
+    "USMALLINT": ("int", "INTEGER"),
+    "UINTEGER": ("bigint", "BIGINT"),
+    "UBIGINT": ("bigint", "BIGINT"),
+    "FLOAT": ("float", None),
+    "DOUBLE": ("double", None),
+    "VARCHAR": ("string", None),
+    "DATE": ("date", None),
+    "TIMESTAMP": ("timestamp", None),
+    "TIMESTAMP WITH TIME ZONE": ("timestamp", "TIMESTAMP"),
+}
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    duckdb_type: str
+    glue_type: str
+    cast: str | None  # DuckDB type to cast to on export, if any
+
+    @property
+    def select_sql(self) -> str:
+        quoted = f'"{self.name}"'
+        return f"CAST({quoted} AS {self.cast}) AS {quoted}" if self.cast else quoted
+
+
+def to_column(name: str, duckdb_type: str) -> Column:
+    """Map one DuckDB column to its Glue type, and the cast needed to get there."""
+    if duckdb_type in _SIMPLE_TYPES:
+        glue_type, cast = _SIMPLE_TYPES[duckdb_type]
+        return Column(name, duckdb_type, glue_type, cast)
+    decimal = re.fullmatch(r"DECIMAL\((\d+),(\d+)\)", duckdb_type.replace(" ", ""))
+    if decimal:
+        precision, scale = decimal.groups()
+        return Column(name, duckdb_type, f"decimal({precision},{scale})", None)
+    return Column(name, duckdb_type, "string", "VARCHAR")
+
+
+def gold_tables(con: duckdb.DuckDBPyConnection) -> list[str]:
+    rows = con.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name",
+        [GOLD_SCHEMA],
+    ).fetchall()
+    return [name for (name,) in rows]
+
+
+def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> list[Column]:
+    rows = con.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
+        [GOLD_SCHEMA, table],
+    ).fetchall()
+    return [to_column(name, data_type) for name, data_type in rows]
+
+
+def export_table(con: duckdb.DuckDBPyConnection, table: str, columns: list[Column]) -> bytes:
+    """One gold table as a Parquet file (bytes), with types Athena can read."""
+    select = ", ".join(c.select_sql for c in columns)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"{table}.parquet"
+        con.execute(
+            f'COPY (SELECT {select} FROM {GOLD_SCHEMA}."{table}") '
+            f"TO '{path}' (FORMAT parquet, COMPRESSION zstd)"
+        )
+        return path.read_bytes()
+
+
+def table_key(table: str) -> str:
+    return f"{GOLD_PREFIX}/{table}/{table}.parquet"
+
+
+def glue_table_input(table: str, columns: list[Column], location: str) -> dict:
+    return {
+        "Name": table,
+        "Description": f"Gold table {table}, published from the dbt warehouse.",
+        "TableType": "EXTERNAL_TABLE",
+        "Parameters": {"classification": "parquet", "managed_by": "retail.publish"},
+        "StorageDescriptor": {
+            "Columns": [{"Name": c.name, "Type": c.glue_type} for c in columns],
+            "Location": location,
+            "InputFormat": _PARQUET_INPUT,
+            "OutputFormat": _PARQUET_OUTPUT,
+            "SerdeInfo": {"SerializationLibrary": _PARQUET_SERDE},
+        },
+    }
+
+
+def register_table(glue, database: str, table_input: dict) -> str:
+    """Create the Glue table, or update it if it exists. Returns what happened."""
+    try:
+        glue.create_table(DatabaseName=database, TableInput=table_input)
+        return "created"
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "AlreadyExistsException":
+            raise
+    glue.update_table(DatabaseName=database, TableInput=table_input)
+    return "updated"
+
+
+def check_database(glue, database: str) -> None:
+    try:
+        glue.get_database(Name=database)
+    except ClientError as error:
+        raise MissingInfrastructure(
+            f"Glue database {database!r} doesn't exist. The catalog is created by "
+            "Terraform: run `make infra-up` (Floci) or `make aws-apply` (AWS) first."
+        ) from error
+
+
+def publish(
+    warehouse: str | Path,
+    store: ObjectStore,
+    catalog_database: str | None = None,
+    glue=None,
+) -> dict[str, int]:
+    """Copy every gold table to the lake and, on S3, register it in Glue.
+
+    Returns the row count of each published table.
+    """
+    on_s3 = isinstance(store, S3Store)
+    if on_s3 and catalog_database:
+        glue = glue or boto3.client("glue")
+        check_database(glue, catalog_database)
+
+    con = duckdb.connect(str(warehouse), read_only=True)
+    try:
+        tables = gold_tables(con)
+        if not tables:
+            raise RuntimeError(f"no tables in schema {GOLD_SCHEMA!r}: run the transform first")
+        published = {}
+        for table in tables:
+            columns = table_columns(con, table)
+            store.put(table_key(table), export_table(con, table, columns))
+            rows = con.execute(f'SELECT count(*) FROM {GOLD_SCHEMA}."{table}"').fetchone()[0]
+            published[table] = rows
+            status = ""
+            if on_s3 and catalog_database:
+                location = f"s3://{store.bucket}/{store._key(f'{GOLD_PREFIX}/{table}')}/"
+                status = register_table(
+                    glue, catalog_database, glue_table_input(table, columns, location)
+                )
+            print(f"{table}: {rows} rows{f', catalog table {status}' if status else ''}")
+        return published
+    finally:
+        con.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--warehouse", required=True, help="DuckDB file dbt builds")
+    parser.add_argument("--lake", required=True, help="file://… or s3://…")
+    parser.add_argument(
+        "--catalog-database",
+        default=os.environ.get("CATALOG_DATABASE"),
+        help="Glue database to register the tables in (S3 lakes only)",
+    )
+    args = parser.parse_args()
+    try:
+        store = open_store(args.lake)
+        tables = publish(args.warehouse, store, args.catalog_database)
+    except MissingInfrastructure as error:
+        raise SystemExit(f"Missing infrastructure: {error}") from None
+    print(f"Published {len(tables)} gold tables to {store.url}/{GOLD_PREFIX}/")
+
+
+if __name__ == "__main__":
+    main()
