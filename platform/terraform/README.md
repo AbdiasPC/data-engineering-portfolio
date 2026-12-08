@@ -61,6 +61,25 @@ The account is a "Sign up for AWS (new)" project in `us-east-2`. Its access is s
 | `make aws-apply` | Carry out exactly the saved plan, after you confirm. |
 | `make aws-destroy` | Lift the deletion protection, then delete everything, data included. Asks twice. |
 
+### Terraform from CI, with no stored keys
+
+`.github/workflows/aws-terraform.yml` runs Terraform for `envs/aws` from GitHub Actions. Each job signs in through **OIDC**: GitHub issues a short-lived token, and AWS exchanges it for role credentials that last only for the job. GitHub stores no AWS key.
+
+| Event | What happens | Role |
+|---|---|---|
+| Pull request touching Terraform | `plan`, shown in the job summary for review | `dep-github-plan`: reads the state and the settings of the managed resources; can't change anything or read the lake's data |
+| Merge to `main` | `plan` again, saved; the apply job **waits for approval** in the GitHub environment `aws`, then applies exactly that plan | `dep-github-apply`: only jobs in the `aws` environment can assume it, and it can change only the resources `envs/aws` manages |
+
+The roles and the OIDC provider live in `envs/aws-bootstrap` (`github_ci.tf`), which is applied only from a laptop. CI can use them but can't widen its own permissions, since its roles aren't in the state it applies. Pull requests from forks get no OIDC token from GitHub, so they can't reach the account at all.
+
+One-time setup:
+
+1. `make aws-bootstrap`: adds the OIDC provider and the two roles (review the plan, type `yes`).
+2. In GitHub, **Settings → Environments → New environment** `aws`, with yourself under **Required reviewers**.
+3. **Settings → Secrets and variables → Actions → Variables**: `AWS_ACCOUNT_ID` = your 12-digit account ID. It identifies the account but grants nothing on its own.
+
+Until `AWS_ACCOUNT_ID` is set, the workflow's jobs are skipped.
+
 ### The pipeline on AWS
 
 With `ON_AWS=1`, the same targets read and write the real lake and state table:

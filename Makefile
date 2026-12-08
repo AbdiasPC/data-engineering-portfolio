@@ -47,7 +47,10 @@ TF_AWS := platform/terraform/envs/aws
 TF_AWS_BOOTSTRAP := platform/terraform/envs/aws-bootstrap
 CATALOG_DATABASE ?= retail_lake
 ATHENA_WORKGROUP ?= retail
-AWS_TF_ENV = AWS_PROFILE=$(AWS_TF_PROFILE) TF_VAR_region=$(AWS_REGION)
+# In CI the credentials come from OIDC, not a profile: run with AWS_TF_PROFILE=
+# and AWS_STATE_BUCKET=… (the bootstrap's local state isn't there)
+AWS_TF_ENV = $(if $(AWS_TF_PROFILE),AWS_PROFILE=$(AWS_TF_PROFILE)) TF_VAR_region=$(AWS_REGION)
+AWS_STATE_BUCKET ?=
 
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform publish athena-check floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
@@ -219,7 +222,8 @@ aws-bootstrap: tools ## Once: create the S3 bucket that keeps Terraform's state 
 
 # The state bucket's name holds the account ID, so the backend is set at init
 aws-init: tools
-	@bucket=$$($(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) output -raw state_bucket) || { \
+	@bucket="$(AWS_STATE_BUCKET)"; \
+	[ -n "$$bucket" ] || bucket=$$($(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS_BOOTSTRAP) output -raw state_bucket) || { \
 		echo "No state bucket yet: run make aws-bootstrap first"; exit 1; }; \
 	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) init -input=false -reconfigure \
 		-backend-config="bucket=$$bucket" -backend-config="region=$(AWS_REGION)"

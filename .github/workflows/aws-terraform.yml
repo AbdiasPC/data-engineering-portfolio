@@ -1,0 +1,149 @@
+# Terraform on the real AWS account, from CI, with no stored keys.
+#
+# Each job signs in to AWS through OIDC: GitHub issues a short-lived token, and
+# AWS exchanges it for role credentials that last only for the job. The roles
+# are created by platform/terraform/envs/aws-bootstrap (applied from a laptop).
+#
+#   pull request   plan envs/aws with the read-only role; the plan goes in the
+#                  job summary for review
+#   push to main   plan again and save it; the apply job waits in the "aws"
+#                  environment until a reviewer approves, then applies exactly
+#                  that saved plan with the apply role
+#
+# Setup (once): repository variable AWS_ACCOUNT_ID, and a GitHub environment
+# "aws" with yourself as required reviewer. Until AWS_ACCOUNT_ID is set, the
+# jobs are skipped.
+name: Terraform on AWS
+
+on:
+  pull_request:
+    paths:
+      - platform/terraform/**
+      - .github/workflows/aws-terraform.yml
+      - Makefile
+  push:
+    branches: [main]
+    paths:
+      - platform/terraform/**
+      - .github/workflows/aws-terraform.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One Terraform run at a time against the account
+concurrency:
+  group: aws-terraform
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  ROLE_PREFIX: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role
+  # make: credentials come from OIDC (no profile), and the state bucket by name
+  MAKE_AWS: AWS_TF_PROFILE= AWS_REGION=us-east-2 AWS_STATE_BUCKET=dep-tfstate-${{ vars.AWS_ACCOUNT_ID }}-us-east-2
+
+jobs:
+  plan:
+    name: Plan
+    # Skipped until the account is configured, and for fork pull requests
+    # (GitHub gives them no OIDC token)
+    if: >-
+      vars.AWS_ACCOUNT_ID != '' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # to request the OIDC token
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sign in to AWS (read-only role)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_PREFIX }}/dep-github-plan
+          role-session-name: plan-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install Terraform (pinned, checksum-verified)
+        run: make tools
+
+      - name: Connect to the state
+        run: make aws-init ${{ env.MAKE_AWS }}
+
+      - name: Plan
+        id: plan
+        working-directory: platform/terraform/envs/aws
+        env:
+          TF_VAR_region: ${{ env.AWS_REGION }}
+        run: |
+          set +e
+          # -lock=false: the read-only role can't take the lock; the apply job
+          # takes it, and Terraform refuses the saved plan if state moved on
+          ../../../../.tools/bin/terraform plan -input=false -no-color -lock=false \
+            -detailed-exitcode -out=aws.tfplan > plan.txt 2>&1
+          code=$?
+          set -e
+          cat plan.txt
+          {
+            echo "## Terraform plan: envs/aws"
+            case $code in
+              0) echo "No changes. AWS matches the code." ;;
+              2) echo "Changes below. On main, the apply job waits for approval." ;;
+              *) echo "**The plan failed.**" ;;
+            esac
+            echo '```'
+            grep -E '^\s*[#~+-]|^Plan:|^No changes|Error' plan.txt | head -n 300
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ $code -eq 1 ] && exit 1
+          echo "changes=$([ $code -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the plan for the apply job
+        if: github.event_name != 'pull_request' && steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: aws-tfplan
+          path: platform/terraform/envs/aws/aws.tfplan
+          retention-days: 1
+
+  apply:
+    name: Apply the reviewed plan
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The approval gate: the job waits here until a required reviewer approves
+    environment: aws
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sign in to AWS (apply role, environment only)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_PREFIX }}/dep-github-apply
+          role-session-name: apply-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install Terraform
+        run: make tools
+
+      - name: Connect to the state
+        run: make aws-init ${{ env.MAKE_AWS }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: aws-tfplan
+          path: platform/terraform/envs/aws
+
+      - name: Apply exactly the saved plan
+        working-directory: platform/terraform/envs/aws
+        env:
+          TF_VAR_region: ${{ env.AWS_REGION }}
+        run: ../../../../.tools/bin/terraform apply -input=false -no-color aws.tfplan
