@@ -70,7 +70,7 @@ The account is a "Sign up for AWS (new)" project in `us-east-2`. Its access is s
 | Pull request touching Terraform | `plan`, shown in the job summary for review | `dep-github-plan`: reads the state and the settings of the managed resources; can't change anything or read the lake's data |
 | Merge to `main` | `plan` again, saved; the apply job **waits for approval** in the GitHub environment `aws`, then applies exactly that plan | `dep-github-apply`: only jobs in the `aws` environment can assume it, and it can change only the resources `envs/aws` manages |
 
-The roles and the OIDC provider live in `envs/aws-bootstrap` (`github_ci.tf`), which is applied only from a laptop. CI can use them but can't widen its own permissions, since its roles aren't in the state it applies. Pull requests from forks get no OIDC token from GitHub, so they can't reach the account at all.
+The roles and the OIDC provider live in `envs/aws-bootstrap` (`github_ci.tf`), which is applied only from a laptop. CI can use them but can't widen its own permissions, since its roles aren't in the state it applies. Pull requests from forks get no OIDC token from GitHub, so they can't reach the account at all. The roles trust GitHub's **immutable subject** (`repo:<owner>@<owner_id>/<repo>@<repo_id>:…`), which repositories created after July 15, 2026 use. A different repository that later takes the same name can't match, because its numeric IDs differ.
 
 One-time setup:
 

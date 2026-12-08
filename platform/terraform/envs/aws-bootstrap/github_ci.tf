@@ -19,6 +19,22 @@ variable "github_repository" {
   default     = "AbdiasPC/data-engineering-portfolio"
 }
 
+# GitHub's token names the repository with its permanent numeric IDs as well as
+# its name (repositories created after July 15, 2026 use this "immutable
+# subject" format). A renamed or re-created repository with the same name can't
+# match, because its IDs differ. From GET /repos/<owner>/<repo>: .owner.id and .id
+variable "github_owner_id" {
+  description = "Numeric ID of the repository owner on GitHub."
+  type        = number
+  default     = 48920867
+}
+
+variable "github_repository_id" {
+  description = "Numeric ID of the repository on GitHub."
+  type        = number
+  default     = 1483967251
+}
+
 variable "github_environment" {
   description = "GitHub environment whose jobs may apply (protect it with required reviewers)."
   type        = string
@@ -39,8 +55,12 @@ locals {
 
   # Pull requests from this repository (GitHub gives fork PRs no token) and
   # pushes to main may plan; only jobs in the protected environment may apply.
-  plan_subjects  = ["repo:${var.github_repository}:pull_request", "repo:${var.github_repository}:ref:refs/heads/main"]
-  apply_subjects = ["repo:${var.github_repository}:environment:${var.github_environment}"]
+  # owner@owner_id/repo@repo_id is GitHub's immutable subject format.
+  owner_name     = split("/", var.github_repository)[0]
+  repo_name      = split("/", var.github_repository)[1]
+  subject_repo   = "repo:${local.owner_name}@${var.github_owner_id}/${local.repo_name}@${var.github_repository_id}"
+  plan_subjects  = ["${local.subject_repo}:pull_request", "${local.subject_repo}:ref:refs/heads/main"]
+  apply_subjects = ["${local.subject_repo}:environment:${var.github_environment}"]
 
   bucket_read_actions = ["s3:GetBucket*", "s3:GetLifecycleConfiguration", "s3:GetEncryptionConfiguration", "s3:GetReplicationConfiguration", "s3:GetAccelerateConfiguration", "s3:ListBucket"]
   catalog_actions     = ["glue:CreateDatabase", "glue:UpdateDatabase", "glue:DeleteDatabase", "glue:TagResource", "glue:UntagResource"]
