@@ -10,6 +10,9 @@
 # sums. Yes/no facts are 0/1 columns (*_flag), because QuickSight has no boolean
 # type, so every rate is sum(flag) / sum(base flag) in both tools.
 # A ratio is always a ratio of sums, never an average of row-level ratios.
+# Ratios cast the numerator to DOUBLE: Athena (Trino) divides integers as
+# integers and keeps a decimal's scale, so 0.9218 would otherwise come out
+# as 0 or 0.9. The same SQL runs on DuckDB and on Athena.
 
 # Column labels are the names business users see, in both tools.
 datasets:
@@ -85,7 +88,7 @@ measures:
     label: Freight share of item value
     dataset: sales_daily
     definition: Freight charged as a share of item value. High values hurt conversion and reviews.
-    superset: SUM(freight) / NULLIF(SUM(gmv), 0)
+    superset: CAST(SUM(freight) AS DOUBLE) / NULLIF(SUM(gmv), 0)
     quicksight: sum({freight}) / sum({gmv})
     format: ".1%"
 
@@ -118,7 +121,7 @@ measures:
     label: Average order value (R$)
     dataset: orders
     definition: GMV per order placed.
-    superset: SUM(order_gmv) / NULLIF(SUM(order_flag), 0)
+    superset: CAST(SUM(order_gmv) AS DOUBLE) / NULLIF(SUM(order_flag), 0)
     quicksight: sum({order_gmv}) / sum({order_flag})
     format: ",.2f"
 
@@ -126,7 +129,7 @@ measures:
     label: Canceled or unavailable
     dataset: orders
     definition: Share of orders placed that were canceled or unavailable.
-    superset: SUM(canceled_flag) * 1.0 / NULLIF(SUM(order_flag), 0)
+    superset: CAST(SUM(canceled_flag) AS DOUBLE) / NULLIF(SUM(order_flag), 0)
     quicksight: sum({canceled_flag}) / sum({order_flag})
     format: ".1%"
 
@@ -134,7 +137,7 @@ measures:
     label: Delivered on time
     dataset: orders
     definition: Share of delivered orders that arrived by the promised date.
-    superset: (SUM(delivered_flag) - SUM(late_flag)) * 1.0 / NULLIF(SUM(delivered_flag), 0)
+    superset: CAST(SUM(delivered_flag) - SUM(late_flag) AS DOUBLE) / NULLIF(SUM(delivered_flag), 0)
     quicksight: (sum({delivered_flag}) - sum({late_flag})) / sum({delivered_flag})
     format: ".1%"
 
@@ -150,7 +153,7 @@ measures:
     label: Late deliveries caused by the seller
     dataset: orders
     definition: Share of late deliveries where the seller handed the order to the carrier after its deadline (the rest are the carrier's).
-    superset: SUM(seller_late_flag) * 1.0 / NULLIF(SUM(late_flag), 0)
+    superset: CAST(SUM(seller_late_flag) AS DOUBLE) / NULLIF(SUM(late_flag), 0)
     quicksight: sum({seller_late_flag}) / sum({late_flag})
     format: ".1%"
 
@@ -190,7 +193,7 @@ measures:
     label: Review score (average)
     dataset: orders
     definition: Average review score (1-5) of reviewed orders.
-    superset: SUM(review_score_or_zero) / NULLIF(SUM(reviewed_flag), 0)
+    superset: CAST(SUM(review_score_or_zero) AS DOUBLE) / NULLIF(SUM(reviewed_flag), 0)
     quicksight: sum({review_score_or_zero}) / sum({reviewed_flag})
     format: ",.2f"
 
@@ -198,7 +201,7 @@ measures:
     label: Orders using a voucher
     dataset: orders
     definition: Share of orders paid at least partly with a voucher.
-    superset: SUM(voucher_flag) * 1.0 / NULLIF(SUM(order_flag), 0)
+    superset: CAST(SUM(voucher_flag) AS DOUBLE) / NULLIF(SUM(order_flag), 0)
     quicksight: sum({voucher_flag}) / sum({order_flag})
     format: ".1%"
 
@@ -214,7 +217,7 @@ measures:
     label: Voucher share of payments
     dataset: orders
     definition: Share of all money paid that came from vouchers.
-    superset: SUM(voucher_amount) / NULLIF(SUM(amount_paid), 0)
+    superset: CAST(SUM(voucher_amount) AS DOUBLE) / NULLIF(SUM(amount_paid), 0)
     quicksight: sum({voucher_amount}) / sum({amount_paid})
     format: ".2%"
 
@@ -222,7 +225,7 @@ measures:
     label: Paid in installments
     dataset: orders
     definition: Share of orders paid in more than one installment.
-    superset: SUM(installment_flag) * 1.0 / NULLIF(SUM(order_flag), 0)
+    superset: CAST(SUM(installment_flag) AS DOUBLE) / NULLIF(SUM(order_flag), 0)
     quicksight: sum({installment_flag}) / sum({order_flag})
     format: ".1%"
 
@@ -239,7 +242,7 @@ measures:
     label: Viewed a product
     dataset: funnel_daily
     definition: Share of sessions that viewed at least one product.
-    superset: SUM(sessions_with_product_view) * 1.0 / NULLIF(SUM(sessions), 0)
+    superset: CAST(SUM(sessions_with_product_view) AS DOUBLE) / NULLIF(SUM(sessions), 0)
     quicksight: sum({sessions_with_product_view}) / sum({sessions})
     format: ".1%"
 
@@ -247,7 +250,7 @@ measures:
     label: Added to cart
     dataset: funnel_daily
     definition: Share of sessions that added something to the cart.
-    superset: SUM(sessions_with_cart) * 1.0 / NULLIF(SUM(sessions), 0)
+    superset: CAST(SUM(sessions_with_cart) AS DOUBLE) / NULLIF(SUM(sessions), 0)
     quicksight: sum({sessions_with_cart}) / sum({sessions})
     format: ".1%"
 
@@ -255,7 +258,7 @@ measures:
     label: Started checkout
     dataset: funnel_daily
     definition: Share of sessions that started checkout.
-    superset: SUM(sessions_with_checkout) * 1.0 / NULLIF(SUM(sessions), 0)
+    superset: CAST(SUM(sessions_with_checkout) AS DOUBLE) / NULLIF(SUM(sessions), 0)
     quicksight: sum({sessions_with_checkout}) / sum({sessions})
     format: ".1%"
 
@@ -263,7 +266,7 @@ measures:
     label: Conversion rate
     dataset: funnel_daily
     definition: Share of sessions that ended in a purchase.
-    superset: SUM(sessions_with_purchase) * 1.0 / NULLIF(SUM(sessions), 0)
+    superset: CAST(SUM(sessions_with_purchase) AS DOUBLE) / NULLIF(SUM(sessions), 0)
     quicksight: sum({sessions_with_purchase}) / sum({sessions})
     format: ".2%"
 
@@ -280,7 +283,7 @@ measures:
     label: Repeat customers
     dataset: customers
     definition: Share of customers with more than one order.
-    superset: SUM(repeat_flag) * 1.0 / NULLIF(SUM(customer_flag), 0)
+    superset: CAST(SUM(repeat_flag) AS DOUBLE) / NULLIF(SUM(customer_flag), 0)
     quicksight: sum({repeat_flag}) / sum({customer_flag})
     format: ".2%"
 
@@ -288,6 +291,6 @@ measures:
     label: Orders per customer
     dataset: customers
     definition: Orders placed per customer.
-    superset: SUM(orders) * 1.0 / NULLIF(SUM(customer_flag), 0)
+    superset: CAST(SUM(orders) AS DOUBLE) / NULLIF(SUM(customer_flag), 0)
     quicksight: sum({orders}) / sum({customer_flag})
     format: ",.3f"
