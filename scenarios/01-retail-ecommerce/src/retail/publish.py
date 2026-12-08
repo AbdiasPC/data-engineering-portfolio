@@ -9,9 +9,10 @@ Parquet, one folder per table::
     gold/bi_orders/bi_orders.parquet
     ...
 
-and, when the lake is on S3, registers each one in the Glue catalog. Athena
-then queries any of them with plain SQL. The lake ends up holding every
-layer: raw, bronze, silver and gold.
+and, when the lake is on S3, registers each one in the Glue catalog, along
+with the raw and bronze tables over the runs already landed (see
+``retail.catalog``). Athena then queries every layer with plain SQL: raw,
+bronze, silver and gold.
 
 Who owns what: Terraform creates the catalog database and the Athena
 workgroup (infrastructure). The tables come from dbt's models, so the pipeline
@@ -39,6 +40,7 @@ import boto3
 import duckdb
 from botocore.exceptions import ClientError
 
+from retail import catalog
 from retail.lake import MissingInfrastructure, ObjectStore, S3Store, open_store
 
 LAYERS = ("silver", "gold")  # warehouse schema = folder in the lake
@@ -201,6 +203,8 @@ def publish(
                     glue, catalog_database, glue_table_input(table, columns, location, layer)
                 )
             print(f"{layer}.{table}: {rows} rows{f', catalog table {status}' if status else ''}")
+        if on_s3 and catalog_database:  # raw and bronze: tables over the runs already there
+            catalog.register(store, glue, catalog_database)
         return published
     finally:
         con.close()

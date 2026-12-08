@@ -110,6 +110,11 @@ jobs:
           tables = boto3.client("glue", **aws).get_tables(DatabaseName="retail_lake")["TableList"]
           names = {t["Name"] for t in tables}
           assert {"fact_order_items", "bi_orders", "silver_orders"} <= names, names
+          # raw and bronze too, one partition per finished run
+          assert {"raw_orders", "bronze_orders", "raw_clickstream", "bronze_clickstream"} <= names, names
+          glue = boto3.client("glue", **aws)
+          parts = glue.get_partitions(DatabaseName="retail_lake", TableName="bronze_orders")["Partitions"]
+          assert len(parts) >= 2, parts
           print(f"{len(gold)} gold files published, {len(names)} tables in the catalog")
           PY
 

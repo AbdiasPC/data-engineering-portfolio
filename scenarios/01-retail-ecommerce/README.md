@@ -20,7 +20,7 @@ Every layer lives in one lake, a folder locally or an S3 bucket on AWS:
 
 | Layer | Path | What it holds | Written by |
 |---|---|---|---|
-| **raw** | `raw/rds/<table>/…`, `raw/clickstream/dt=…/hour=…/` | Untouched landings: store extracts and web events as gzipped JSON Lines, each run with a manifest. Kept 30 days on AWS | `extract`, `replay` |
+| **raw** | `raw/rds/<table>/…`, `raw/clickstream/dt=…/hour=…/` | Untouched landings: store extracts and web events as gzipped JSON Lines, each run with a manifest. Kept 60 days on AWS | `extract`, `replay` |
 | **bronze** | `bronze/rds/<table>/…`, `bronze/clickstream/dt=…/` | The same data typed as Parquet, with run metadata; append-only. Rebuildable from raw without touching the store | `load-bronze`, `compact` |
 | **silver** | `silver/<table>/<table>.parquet` | Latest version of each row, deduplicated events and sessions | dbt, then `publish` |
 | **gold** | `gold/<table>/<table>.parquet` | Star schema and BI tables | dbt, then `publish` |
@@ -35,7 +35,7 @@ Every layer lives in one lake, a folder locally or an S3 bucket on AWS:
                     Superset dashboards ──── SQL ────────────▶ Athena (workgroup with a scan limit)
 ```
 
-dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
+dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
 
 ## Progress
 
@@ -235,10 +235,10 @@ The local build proved the pipeline and the numbers. This window answers a diffe
 
 | Piece | AWS service | Created by |
 |---|---|---|
-| Data lake: raw, bronze, silver, gold | S3 (`retail-lake-<account>-us-east-2`): private, encrypted, versioned, old versions expire, raw landings expire after 30 days | Terraform |
+| Data lake: raw, bronze, silver, gold | S3 (`retail-lake-<account>-us-east-2`): private, encrypted, versioned, old versions expire, raw landings expire after 60 days | Terraform |
 | Extraction watermarks and run locks | DynamoDB `etl_control`: on-demand, point-in-time recovery, deletion protection | Terraform |
 | Catalog | Glue database `retail_lake` | Terraform |
-| Silver and gold tables in the catalog | 26 Glue tables over `silver/<table>/` and `gold/<table>/` Parquet, columns read from the warehouse each run (14 gold when first measured) | The pipeline (`make publish`) |
+| Tables in the catalog | Every layer: `raw_*` and `bronze_*` per source (one partition per finished run), and 26 silver and gold tables, columns read from the data each run | The pipeline (`make publish`) |
 | SQL engine | Athena workgroup `retail`: 1 GB scan limit per query, results expire after 7 days | Terraform |
 | Terraform's own state | S3 bucket, versioned, with a lock file | Terraform (bootstrap, once) |
 | Dashboards | Superset (Docker, on the laptop), reading gold through Athena | `make bi-up ON_AWS=1` |

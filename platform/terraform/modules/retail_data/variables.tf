@@ -58,5 +58,5 @@ variable "tags" {
 variable "raw_retention_days" {
   description = "Days to keep files in the raw landing (raw/). Bronze can be rebuilt from raw within this window."
   type        = number
-  default     = 30
+  default     = 60
 }
