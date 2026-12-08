@@ -1,6 +1,6 @@
 # BI prototype: Superset on the gold layer
 
-Five dashboards on the retail gold layer, built locally in Apache Superset before the cloud step. The point is to settle what each dashboard shows and what every number should be, so the QuickSight build in the cloud is a rebuild of known designs, checked against known numbers, not exploration on a 30-day trial clock.
+Five dashboards on the retail gold layer, built locally in Apache Superset before the cloud step. The point is to settle what each dashboard shows and what every number should be, so the cloud step is a change of connection, checked against known numbers, not a rebuild.
 
 | Dashboard | Answers |
 |---|---|
@@ -78,11 +78,11 @@ Amazon Quick isn't used. On this account's plan, Quick Free and Plus don't inclu
 | Every chart runs through Superset's own query engine | `make bi-check`, CI |
 | Every dashboard renders in a browser, with no chart errors; screenshots kept | `platform/superset/check_ui.py`, CI |
 
-## From here to QuickSight
+## If QuickSight is used later
 
-For each dashboard, the rebuild follows the same files:
+The dashboards run on Athena through Superset (above), so QuickSight isn't part of the build. The files are ready for it anyway:
 
-1. One QuickSight dataset per `datasets:` entry in `measures.yml` (the `bi_*` tables in Redshift), with the column labels from `labels`.
+1. One QuickSight dataset per `datasets:` entry in `measures.yml` (the `bi_*` tables, through Athena), with the column labels from `labels`.
 2. One calculated field per measure, from its `quicksight:` formula.
 3. The charts and filters in `dashboards.yml`, in the same layout.
 4. The numbers from `make bi-check` as the expected values.

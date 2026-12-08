@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** in progress: data sources, bronze and silver done; gold layer next
+**Status:** pipeline, dashboards and the AWS window done; CI against AWS next. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
 
 ## Business problem
 
@@ -14,9 +14,23 @@ Orders keep changing after purchase: they're approved, shipped, delivered, cance
 - Transactional database (orders, items, payments, products, customers, sellers), replayed day by day from a public e-commerce dataset
 - Website clickstream, generated so it reconciles with real orders
 
-## Planned architecture
+## Architecture
 
-Database → incremental extraction → data lake (bronze, silver) → warehouse star schema → dashboards with an in-memory BI engine. Built locally first, then validated on AWS (S3, Athena, Redshift, RDS, QuickSight).
+Store database → incremental extraction → data lake (bronze) → dbt (silver, gold star schema) → gold published to the lake → SQL engine → dashboards. Built and tested locally first, then run on AWS:
+
+```
+                    local (laptop / CI)                          AWS (us-east-2)
+ Postgres store ──▶ extract / compact ──────────────────▶ S3 lake: bronze/        watermarks in DynamoDB
+                                                                │
+                    dbt on DuckDB: silver, gold  ◀──────────────┘  (reads bronze over S3)
+                           │
+                           └── publish ──────────────────▶ S3 lake: gold/ (Parquet)
+                                                                │  tables in the Glue catalog
+                                                                ▼
+                    Superset dashboards  ──── SQL ──────▶ Athena (workgroup with a scan limit)
+```
+
+All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
 
 ## Progress
 
@@ -35,7 +49,8 @@ Database → incremental extraction → data lake (bronze, silver) → warehouse
 | Orchestration ([`platform/airflow`](../../platform/airflow/)) | Airflow on a local kind cluster runs the daily pipeline, one simulated day per run | Done |
 | Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
 | BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
-| Cloud window | Athena, Redshift and QuickSight on real AWS, built by the same Terraform | Next |
+| Cloud window ([case study](#on-aws-case-study)) | The lake, state, catalog and Athena on real AWS, built by Terraform; the dashboards run on Athena and match local to the cent. Redshift and Amazon Quick were evaluated and left out, with the reasons | Done |
+| CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Next |
 
 ## Run it locally
 
@@ -204,3 +219,102 @@ The store belongs to the shop's application team; the data team only reads from 
 ### Two kinds of time
 
 Business timestamps (`purchased_at`, `shipped_at`, ...) are **simulated** time. `updated_at` is **technical** time: the real moment the database changed the row. Incremental extraction uses `updated_at` as its watermark, exactly as it would against a real application database.
+
+## On AWS: case study
+
+The local build proved the pipeline and the numbers. This window answers a different question: does the same code run on a real AWS account, with infrastructure as code, no stored secrets and a cost close to zero, and does it give **exactly** the same numbers?
+
+### What runs where
+
+| Piece | AWS service | Created by |
+|---|---|---|
+| Data lake, bronze and published gold | S3 (`retail-lake-<account>-us-east-2`): private, encrypted, versioned, old versions expire | Terraform |
+| Extraction watermarks and run locks | DynamoDB `etl_control`: on-demand, point-in-time recovery, deletion protection | Terraform |
+| Catalog | Glue database `retail_lake` | Terraform |
+| Gold tables in the catalog | 14 Glue tables over `gold/<table>/` Parquet, columns read from the warehouse each run | The pipeline (`make publish`) |
+| SQL engine | Athena workgroup `retail`: 1 GB scan limit per query, results expire after 7 days | Terraform |
+| Terraform's own state | S3 bucket, versioned, with a lock file | Terraform (bootstrap, once) |
+| Dashboards | Superset (Docker, on the laptop), reading gold through Athena | `make bi-up ON_AWS=1` |
+
+### Results: the cloud gives the same numbers
+
+Every step was run on the real account and compared with the local build of the same data:
+
+| Measure | Local lake (DuckDB) | Lake on S3 + DynamoDB (DuckDB) | Dashboards on Athena |
+|---|---|---|---|
+| GMV (R$) | 12,736,812.37 | 12,736,812.37 | 12,736,812.37 |
+| Net revenue (R$) | 14,739,178.68 | 14,739,178.68 | 14,739,178.68 |
+| Orders | 92,909 | 92,909 | 92,909 |
+| On-time share | 0.9218 | 0.9218 | 0.92178 |
+| Sessions | 61,908 | 61,908 | 61,908 |
+
+The middle column is the warehouse rebuilt from the S3 lake; the last is Superset's charts answered by Athena from the published gold files.
+
+- The dbt build on the S3 lake passed all 120 tests, with one known warning (139 Olist orders whose milestones are out of order).
+- All 33 dashboard charts returned data through Athena (`make bi-check`).
+- A query by region in the Athena console ran in about 0.6 seconds and scanned about 120 KB, because Athena reads only the Parquet columns a query needs.
+
+### Decisions and why
+
+**No access keys anywhere.** Humans sign in with `aws login` (the console login, with MFA), which gives the CLI short-lived credentials it refreshes for up to 12 hours. Terraform borrows them through a `credential_process` profile. The pipeline's make targets load them into each command's environment without printing them, and Superset's container uses the same session. There is no IAM user and no key to rotate or leak. GitHub secret scanning with push protection is on as a second line of defense.
+
+**Infrastructure only through reviewed plans.**
+- `make aws-plan` saves the plan to a file, and `make aws-apply` carries out exactly that file after showing it again and asking for `yes`. If anything changed in between, Terraform refuses the stale plan.
+- State lives in a versioned S3 bucket with a lock file.
+- The DynamoDB table has deletion protection, and destroying it takes two separate confirmations.
+- A plan after the apply showed no drift.
+
+**Who owns what.** Terraform owns infrastructure: the buckets, the table, the catalog database and the Athena workgroup. The pipeline owns the Glue *tables*, because they follow the dbt models; a new column in a model reaches Athena on the next publish without a Terraform change.
+
+**Cost guards, not just alerts.**
+- A $5 monthly budget with email alerts.
+- The Athena workgroup **cancels** any query that would scan more than 1 GB (about half a US cent), and users can't override it.
+- Query results and old object versions expire.
+- DynamoDB bills per request.
+
+With a gold layer of a few MB, the whole window is expected to cost cents.
+
+**Superset on Athena instead of Amazon Quick.** On this account's plan, Quick Free and Plus don't include dashboards; authoring them needs Quick Enterprise, about $40 per user per month plus a $250 per account per month fee. The dashboards were already defined as code, so pointing them at Athena gives the same pattern, a BI tool over the lake through its SQL engine, for about $0. Switching between DuckDB and Athena changes only the connection: the charts, measures and filters are the same files.
+
+**One SQL for two engines.** Athena (Trino) divides integers as integers and keeps a decimal's scale, so an on-time share of 0.92 would come out as 0 or 0.9. DuckDB doesn't, so the local dashboards never showed it. This was caught while moving the dashboards to Athena, before they ran there: every ratio measure now casts its numerator to `DOUBLE`, and the same SQL gives the same numbers on both engines.
+
+**Why there's no Redshift.** Athena and Redshift solve different problems, and this workload only has Athena's:
+
+| | Athena | Redshift |
+|---|---|---|
+| What it is | A query engine over files in S3; no storage of its own | A data warehouse: its own storage, caching, sort and distribution keys, workload management, materialized views |
+| How you pay | Per data scanned (about $5 per TB), nothing while idle | Per compute time (Serverless: RPU-hours while queries run) |
+| Best for | Occasional and exploratory queries over the lake | Many users hitting the same large tables all day, with predictable speed |
+
+Here gold is a few MB and a dashboard query scans about 120 KB, so Athena costs a fraction of a cent and answers in under a second. A warehouse would add cost and moving parts without changing a number. I'd add Redshift when one of these shows up:
+
+- **Cost crossover:** bytes scanned per query × queries per day makes Athena cost more than a small warehouse running the same load. Partitioning and Parquet push that point a long way out, so the trigger is sustained heavy use, not data size alone.
+- **Concurrency and latency:** many dashboard users at once, queries queueing, or a sub-second target that Athena can't hold.
+- **Workload isolation:** heavy transformations slowing down the dashboards, which Redshift's workload management separates.
+- **Features the lake lacks:** incrementally refreshed materialized views, or sharing live data with another team's warehouse.
+
+Adding it would not mean rebuilding: Redshift Spectrum reads the same Glue catalog, so the gold tables are queryable from Redshift as they are, and dbt or Superset would only switch connection. A sandbox in a separate AWS account, on Redshift Serverless's free trial credit, is the way to try it without putting the main account at risk.
+
+### Problems found on the real account
+
+Running every step on a real account surfaced problems that tests and the emulator couldn't show:
+
+- **The new AWS sign-up has no root user and no IAM console users.** The account belongs to an AWS Builder ID (MFA lives there), and programmatic access comes from `aws login`. The access design above follows from that.
+- **The AWS CLI package for macOS was refused by its own signature check.** Amazon signs it as "AMZN Mobile LLC". The check now matches Amazon's Apple team ID, which can't be reissued to anyone else, and requires Apple notarization.
+- **Superset couldn't use the login session** until boto3's `crt` extra was added. The image build now fails if that library is missing, instead of 33 charts failing later.
+
+### Run it on AWS
+
+Needs an AWS account (the "Sign up for AWS (new)" kind) and Docker. Everything else installs into the repository.
+
+1. Turn on MFA for the AWS Builder ID, and create a monthly budget with email alerts.
+2. `make tools`: Terraform and the AWS CLI, pinned and signature-checked.
+3. `make aws-login`: browser sign-in; checks the account and identity.
+4. `make aws-bootstrap`, once: the state bucket.
+5. `make aws-plan`, then `make aws-apply`: the lake, table, catalog and Athena workgroup.
+6. `make ingest ON_AWS=1` and `make transform ON_AWS=1`: the pipeline on the real lake.
+7. `make publish ON_AWS=1` and `make athena-check ON_AWS=1`: gold in the catalog, checked by Athena.
+8. `make bi-up ON_AWS=1` and `make bi-check`: the dashboards through Athena.
+9. `make aws-destroy` removes everything, data included, after two confirmations.
+
+Details are in [`platform/terraform`](../../platform/terraform/README.md) and [`bi/`](bi/README.md).

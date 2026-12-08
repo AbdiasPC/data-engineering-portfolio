@@ -3,7 +3,7 @@
 Each run of this DAG moves the retail simulation forward one day and carries
 that day through the whole pipeline:
 
-    replay_day -> wait_for_lag -> extract_store      -> build_warehouse
+    replay_day -> wait_for_lag -> extract_store      -> build_warehouse -> publish_gold
                                 -> compact_clickstream ->
 
 * ``replay_day`` writes the day's orders, status changes, reviews and price
@@ -16,10 +16,14 @@ that day through the whole pipeline:
   bronze layer; ``compact_clickstream`` turns raw event files into bronze
   Parquet. They don't depend on each other, so they run in parallel.
 * ``build_warehouse`` builds and tests silver and gold with dbt.
+* ``publish_gold`` copies the gold tables to the lake as Parquet and, on S3,
+  updates their tables in the Glue catalog, so Athena and the dashboards on it
+  see the new day. It runs only after every dbt test has passed.
 
 Every step is safe to retry: a replay day is applied once, all or nothing;
 clickstream files are rewritten byte for byte; the extraction commits its
-watermark only after its manifest; dbt rebuilds tables from bronze.
+watermark only after its manifest; dbt rebuilds tables from bronze;
+publishing overwrites each table's one file.
 
 The paths and connection come from environment variables, so the same DAG
 runs in the kind cluster and in local tests.
@@ -45,6 +49,7 @@ SCHEDULE = os.environ.get("RETAIL_SCHEDULE", "@hourly")  # one simulated day per
 LAKE_URL = os.environ.get("RETAIL_LAKE_URL", f"file://{DATA}/lake")
 STATE_URL = os.environ.get("RETAIL_STATE_URL", f"file://{DATA}/state")
 ON_S3 = LAKE_URL.startswith("s3://")
+CATALOG = os.environ.get("RETAIL_CATALOG_DATABASE", "retail_lake")  # Glue, S3 lakes only
 
 # The connection string is read by the shell at run time, never rendered into
 # the task's command, so the password doesn't show up in the Airflow UI.
@@ -110,4 +115,18 @@ with DAG(
         append_env=True,
     )
 
-    replay_day >> wait_for_lag >> [extract_store, compact_clickstream] >> build_warehouse
+    publish_gold = BashOperator(
+        task_id="publish_gold",
+        bash_command=(
+            f"{BIN}/python -m retail.publish --warehouse {DATA}/warehouse/retail.duckdb"
+            f" --lake {LAKE_URL}" + (f" --catalog-database {CATALOG}" if ON_S3 else "")
+        ),
+    )
+
+    (
+        replay_day
+        >> wait_for_lag
+        >> [extract_store, compact_clickstream]
+        >> build_warehouse
+        >> publish_gold
+    )
