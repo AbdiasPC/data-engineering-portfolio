@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Download kind, kubectl, helm and terraform at pinned versions into a folder inside the
-# repository (default .tools/bin), checking each download against the checksum
-# its project publishes. Nothing is installed system-wide, and tools already
-# at the right version are skipped. Run through `make tools`.
+# Download kind, kubectl, helm, terraform and the AWS CLI at pinned versions into a
+# folder inside the repository (default .tools/bin), checking each download
+# against the checksum or signature its project publishes. Nothing is installed
+# system-wide, and tools already at the right version are skipped. Run through
+# `make tools`.
 set -euo pipefail
 
-: "${KIND_VERSION:?}" "${KUBECTL_VERSION:?}" "${HELM_VERSION:?}" "${TERRAFORM_VERSION:?}"
+: "${KIND_VERSION:?}" "${KUBECTL_VERSION:?}" "${HELM_VERSION:?}" "${TERRAFORM_VERSION:?}" "${AWSCLI_VERSION:?}"
 DEST=${TOOLS_BIN:-.tools/bin}
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -86,6 +87,66 @@ else
   fi
   unzip -q -o "$tmp/$zip" terraform -d "$tmp"
   install -m 0755 "$tmp/terraform" "$DEST/terraform"
+fi
+
+# The AWS CLI publishes no checksums: Linux zips carry a PGP signature from the
+# AWS CLI team (key kept in keys/, its fingerprint pinned here), and the macOS
+# package is signed by Amazon and notarized by Apple. It installs into
+# .tools/aws-cli with a link in $DEST, never system-wide.
+AWSCLI_FINGERPRINT=FB5DB77FD5C118B80511ADA8A6310ACC4672475C
+aws_home="$(dirname "$DEST")/aws-cli"
+if current aws "aws-cli/$AWSCLI_VERSION " --version; then
+  echo "aws-cli $AWSCLI_VERSION already installed"
+else
+  echo "Downloading aws-cli $AWSCLI_VERSION ($os/$arch)"
+  rm -rf "$aws_home"
+  if [[ "$os" == darwin ]]; then
+    pkg="$tmp/AWSCLIV2.pkg"
+    curl -fsSL --retry 3 -o "$pkg" "https://awscli.amazonaws.com/AWSCLIV2-$AWSCLI_VERSION.pkg"
+    signature=$(pkgutil --check-signature "$pkg" || true)
+    if ! grep -q "Developer ID Installer: Amazon.com Services LLC" <<<"$signature" \
+      || ! grep -q "signed by a developer certificate issued by Apple" <<<"$signature"; then
+      echo "The AWS CLI package isn't signed by Amazon:" >&2
+      echo "$signature" >&2
+      exit 1
+    fi
+    # Install for this user only, into the parent of aws_home (no sudo)
+    mkdir -p "$(dirname "$aws_home")"
+    parent=$(cd "$(dirname "$aws_home")" && pwd)
+    cat >"$tmp/choices.xml" <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <array>
+    <dict>
+      <key>choiceAttribute</key>
+      <string>customLocation</string>
+      <key>attributeSetting</key>
+      <string>$parent</string>
+      <key>choiceIdentifier</key>
+      <string>default</string>
+    </dict>
+  </array>
+</plist>
+XML
+    installer -pkg "$pkg" -target CurrentUserHomeDirectory -applyChoiceChangesXML "$tmp/choices.xml" >/dev/null
+  else
+    command -v gpg >/dev/null || { echo "gpg is needed to verify the AWS CLI download" >&2; exit 1; }
+    case "$arch" in amd64) aws_arch=x86_64 ;; arm64) aws_arch=aarch64 ;; esac
+    url="https://awscli.amazonaws.com/awscli-exe-linux-$aws_arch-$AWSCLI_VERSION.zip"
+    curl -fsSL --retry 3 -o "$tmp/awscli.zip" "$url"
+    curl -fsSL --retry 3 -o "$tmp/awscli.zip.sig" "$url.sig"
+    mkdir -m 700 "$tmp/gnupg"
+    gpg --homedir "$tmp/gnupg" --quiet --import "$(dirname "$0")/keys/aws-cli-team.asc" 2>/dev/null
+    if ! gpg --homedir "$tmp/gnupg" --status-fd 1 --verify "$tmp/awscli.zip.sig" "$tmp/awscli.zip" 2>/dev/null \
+      | grep -q "^\[GNUPG:\] VALIDSIG $AWSCLI_FINGERPRINT "; then
+      echo "Signature check failed for $url" >&2
+      exit 1
+    fi
+    unzip -q -o "$tmp/awscli.zip" -d "$tmp"
+    "$tmp/aws/install" --install-dir "$aws_home" --bin-dir "$tmp/aws-bin" >/dev/null
+  fi
+  ln -sfn "$(cd "$aws_home" && pwd)/$([[ "$os" == darwin ]] && echo aws || echo v2/current/bin/aws)" "$DEST/aws"
 fi
 
 echo "Tools ready in $DEST"
