@@ -1,7 +1,12 @@
-# Bootstrap for the aws environment: the S3 bucket that keeps Terraform's own
-# state. It has to exist before envs/aws can use it, so it is created here, once,
-# with `make aws-bootstrap`. This folder's state stays local (git-ignored); it
-# holds a single bucket that is never meant to change.
+# Bootstrap for the aws environment, applied only from a laptop with
+# `make aws-bootstrap`:
+#
+# * the S3 bucket that keeps Terraform's own state (it has to exist before
+#   envs/aws can use it);
+# * the roles GitHub Actions uses for envs/aws (github_ci.tf), so CI can never
+#   widen its own permissions.
+#
+# This folder's state stays local (git-ignored). Nothing here changes often.
 #
 # Credentials come from the AWS CLI login (make aws-login); there are no keys.
 
@@ -28,7 +33,7 @@ provider "aws" {
   default_tags {
     tags = {
       project    = "data-engineering-portfolio"
-      purpose    = "terraform-state"
+      purpose    = "terraform-bootstrap"
       managed_by = "terraform"
     }
   }
