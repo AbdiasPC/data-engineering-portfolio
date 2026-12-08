@@ -1,5 +1,5 @@
-# AWS environment: the same retail storage as envs/local, on the real account.
-# Only the provider settings differ; the module is unchanged.
+# AWS environment: the same retail storage as envs/local, on the real account,
+# plus the Athena query layer, which only this environment has.
 #
 # Credentials come from the AWS CLI login (make aws-login): short-lived, rotated
 # by the CLI, no access keys anywhere. State lives in the S3 bucket created by
@@ -53,6 +53,14 @@ module "retail_data" {
   allow_destroy = var.allow_destroy
 }
 
+# Athena over the gold tables that make publish writes to the lake
+module "retail_analytics" {
+  source = "../../modules/retail_analytics"
+
+  results_bucket_name = "retail-athena-results-${data.aws_caller_identity.current.account_id}-${var.region}"
+  allow_destroy       = var.allow_destroy
+}
+
 output "lake_url" {
   value = module.retail_data.lake_url
 }
@@ -63,4 +71,12 @@ output "state_url" {
 
 output "catalog_database" {
   value = module.retail_data.catalog_database
+}
+
+output "athena_workgroup" {
+  value = module.retail_analytics.workgroup
+}
+
+output "athena_results_url" {
+  value = module.retail_analytics.results_url
 }

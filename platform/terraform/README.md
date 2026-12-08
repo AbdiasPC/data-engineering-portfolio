@@ -5,6 +5,7 @@ Terraform owns every piece of infrastructure the pipeline uses. The pipeline onl
 ```
 platform/terraform/
 ├── modules/retail_data/   # what the scenario needs, written once
+├── modules/retail_analytics/  # Athena workgroup and results bucket (AWS only)
 └── envs/
     ├── local/             # that module on Floci, the AWS emulator on your machine
     ├── aws-bootstrap/     # once: the S3 bucket that holds envs/aws's state
@@ -70,6 +71,19 @@ make transform ON_AWS=1  # dbt reads bronze from S3 and builds silver and gold
 ```
 
 The source store (Postgres) and the dbt warehouse (DuckDB) stay on your machine; only the lake and the watermarks move to AWS. The make targets load the CLI login's temporary keys into each command's environment without printing them, and boto3 and DuckDB read them from there. The keys are short-lived and are not refreshed during a run: if a long run stops with an expired-token error, run `make aws-login` and start it again. Extraction resumes from the last saved watermarks.
+
+### Querying gold with Athena
+
+```bash
+make publish ON_AWS=1       # gold tables to s3://…/gold/<table>/ as Parquet, registered in Glue
+make athena-check ON_AWS=1  # the reconciliation totals, computed by Athena
+```
+
+`make publish` copies every table in the warehouse's `gold` schema to the lake and creates or updates its table in the `retail_lake` Glue catalog, with the columns read from the warehouse each time. A column added to a dbt model therefore reaches Athena on the next publish. Terraform owns the catalog database and the Athena workgroup; the tables follow the dbt models, so the pipeline owns them.
+
+The `retail` workgroup controls cost: every query's results go to `retail-athena-results-<account>-us-east-2` and expire after 7 days, and Athena cancels any query that would scan more than 1 GB, about half a US cent. Users can't override these settings. Gold is a few MB, so a full scan of every table is far below the limit.
+
+`make athena-check` should print the same GMV, net revenue, order count, on-time share and session count as the warehouse. In the console, open Athena, choose the `retail` workgroup and the `retail_lake` database, and query any gold table.
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
 

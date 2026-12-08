@@ -45,9 +45,11 @@ AWS_LOGIN_PROFILE ?= portfolio
 AWS_TF_PROFILE ?= portfolio-tf
 TF_AWS := platform/terraform/envs/aws
 TF_AWS_BOOTSTRAP := platform/terraform/envs/aws-bootstrap
+CATALOG_DATABASE ?= retail_lake
+ATHENA_WORKGROUP ?= retail
 AWS_TF_ENV = AWS_PROFILE=$(AWS_TF_PROFILE) TF_VAR_region=$(AWS_REGION)
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform floci-up floci-down
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform publish athena-check floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
@@ -153,6 +155,14 @@ ingest: extract compact ## Extract the store and compact the clickstream into br
 transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+
+publish: ## Copy gold to the lake as Parquet; on S3 also register the tables in the Glue catalog
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.publish --warehouse $(WAREHOUSE_PATH) \
+		--lake $(LAKE_URL) $(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
+
+athena-check: ## On AWS: the reconciliation totals computed by Athena (compare with the warehouse)
+	@test -n "$(ON_AWS)" || { echo "Athena runs on AWS only: make athena-check ON_AWS=1"; exit 1; }
+	$(AWS_RUN_ENV) $(BIN)/python -m retail.athena --workgroup $(ATHENA_WORKGROUP) --database $(CATALOG_DATABASE)
 
 floci-up: ## Start Floci, the local AWS emulator, on port 4566 (data kept in data/floci)
 	mkdir -p data/floci

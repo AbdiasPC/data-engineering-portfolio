@@ -1,0 +1,195 @@
+"""Publishing gold: Parquet in the lake, tables in the Glue catalog."""
+
+import io
+from decimal import Decimal
+
+import boto3
+import duckdb
+import polars as pl
+import pytest
+from moto import mock_aws
+
+from retail.lake import LocalStore, MissingInfrastructure, S3Store
+from retail.publish import publish, table_key, to_column
+
+
+@pytest.fixture
+def warehouse(tmp_path):
+    path = tmp_path / "retail.duckdb"
+    con = duckdb.connect(str(path))
+    con.execute("CREATE SCHEMA gold")
+    con.execute(
+        """
+        CREATE TABLE gold.fact_order_items AS
+        SELECT * FROM (VALUES
+            ('o1', 1, 10.50::DECIMAL(12,2), true,  TIMESTAMP '2026-09-01 10:00:00',
+             TIMESTAMPTZ '2026-09-01 10:00:00+00', DATE '2026-09-01', 3::HUGEINT, INTERVAL 2 DAY),
+            ('o2', 2, 20.25::DECIMAL(12,2), false, TIMESTAMP '2026-09-02 11:30:00',
+             TIMESTAMPTZ '2026-09-02 11:30:00+00', DATE '2026-09-02', 4::HUGEINT, INTERVAL 1 HOUR)
+        ) AS t(order_id, qty, gmv, is_late, purchased_at, shipped_at, purchase_date, items, wait)
+        """
+    )
+    con.execute("CREATE TABLE gold.dim_date AS SELECT DATE '2026-09-01' AS day")
+    # a view and another schema are not published
+    con.execute("CREATE VIEW gold.v_orders AS SELECT * FROM gold.fact_order_items")
+    con.execute("CREATE SCHEMA silver")
+    con.execute("CREATE TABLE silver.orders AS SELECT 1 AS x")
+    con.close()
+    return path
+
+
+@pytest.fixture
+def aws(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    with mock_aws():
+        yield
+
+
+def test_types_map_to_ones_athena_reads():
+    assert to_column("a", "DECIMAL(12,2)").glue_type == "decimal(12,2)"
+    assert to_column("a", "HUGEINT").glue_type == "bigint"
+    assert to_column("a", "HUGEINT").cast == "BIGINT"
+    assert to_column("a", "TIMESTAMP WITH TIME ZONE").glue_type == "timestamp"
+    assert to_column("a", "VARCHAR").glue_type == "string"
+    assert to_column("a", "INTERVAL").glue_type == "string"
+    assert to_column("a", "INTEGER[]").cast == "VARCHAR"
+
+
+def test_publishes_every_gold_table_to_a_local_lake(tmp_path, warehouse):
+    store = LocalStore(tmp_path / "lake")
+    published = publish(warehouse, store)
+    assert published == {"dim_date": 1, "fact_order_items": 2}
+    assert store.list("gold/") == [table_key("dim_date"), table_key("fact_order_items")]
+
+    frame = pl.read_parquet(io.BytesIO(store.get(table_key("fact_order_items"))))
+    assert frame["order_id"].to_list() == ["o1", "o2"]
+    assert frame["gmv"].to_list() == [Decimal("10.50"), Decimal("20.25")]
+    assert frame["items"].dtype == pl.Int64  # was HUGEINT
+    assert frame["wait"].dtype == pl.String  # INTERVAL has no Glue type
+
+
+def test_publishing_twice_overwrites_instead_of_adding_files(tmp_path, warehouse):
+    store = LocalStore(tmp_path / "lake")
+    publish(warehouse, store)
+    publish(warehouse, store)
+    assert len(store.list("gold/fact_order_items/")) == 1
+
+
+def test_registers_tables_in_glue_with_matching_columns(warehouse, aws):
+    boto3.client("s3").create_bucket(Bucket="lake")
+    glue = boto3.client("glue")
+    glue.create_database(DatabaseInput={"Name": "retail_lake"})
+    store = S3Store("lake")
+
+    publish(warehouse, store, "retail_lake", glue=glue)
+
+    table = glue.get_table(DatabaseName="retail_lake", Name="fact_order_items")["Table"]
+    descriptor = table["StorageDescriptor"]
+    assert descriptor["Location"] == "s3://lake/gold/fact_order_items/"
+    assert descriptor["SerdeInfo"]["SerializationLibrary"].endswith("ParquetHiveSerDe")
+    types = {c["Name"]: c["Type"] for c in descriptor["Columns"]}
+    assert types == {
+        "order_id": "string",
+        "qty": "int",
+        "gmv": "decimal(12,2)",
+        "is_late": "boolean",
+        "purchased_at": "timestamp",
+        "shipped_at": "timestamp",
+        "purchase_date": "date",
+        "items": "bigint",
+        "wait": "string",
+    }
+    assert store.exists(table_key("fact_order_items"))
+
+
+def test_a_second_publish_updates_the_catalog(warehouse, aws):
+    boto3.client("s3").create_bucket(Bucket="lake")
+    glue = boto3.client("glue")
+    glue.create_database(DatabaseInput={"Name": "retail_lake"})
+    publish(warehouse, S3Store("lake"), "retail_lake", glue=glue)
+
+    con = duckdb.connect(str(warehouse))
+    con.execute("ALTER TABLE gold.dim_date ADD COLUMN is_weekend BOOLEAN DEFAULT false")
+    con.close()
+    publish(warehouse, S3Store("lake"), "retail_lake", glue=glue)
+
+    columns = glue.get_table(DatabaseName="retail_lake", Name="dim_date")["Table"][
+        "StorageDescriptor"
+    ]["Columns"]
+    assert [c["Name"] for c in columns] == ["day", "is_weekend"]
+
+
+def test_fails_clearly_without_the_catalog_database(warehouse, aws):
+    boto3.client("s3").create_bucket(Bucket="lake")
+    with pytest.raises(MissingInfrastructure, match="Terraform"):
+        publish(warehouse, S3Store("lake"), "retail_lake")
+
+
+def test_fails_when_gold_is_empty(tmp_path):
+    path = tmp_path / "empty.duckdb"
+    duckdb.connect(str(path)).close()
+    with pytest.raises(RuntimeError, match="run the transform first"):
+        publish(path, LocalStore(tmp_path / "lake"))
+
+
+class FakeAthena:
+    """Just enough of the Athena client: one query that runs, then finishes."""
+
+    def __init__(self, state="SUCCEEDED", pages=None):
+        self.state, self.pages, self.started, self.polls = state, pages or [], None, 0
+
+    def start_query_execution(self, **kwargs):
+        self.started = kwargs
+        return {"QueryExecutionId": "q1"}
+
+    def get_query_execution(self, QueryExecutionId):
+        self.polls += 1
+        state = "RUNNING" if self.polls == 1 else self.state
+        return {
+            "QueryExecution": {
+                "Status": {"State": state, "StateChangeReason": "scan limit exceeded"},
+                "Statistics": {"DataScannedInBytes": 2_500_000},
+            }
+        }
+
+    def get_paginator(self, name):
+        pages = self.pages
+
+        class Paginator:
+            def paginate(self, QueryExecutionId):
+                return iter(pages)
+
+        return Paginator()
+
+
+def page(rows, names=None):
+    result = {"ResultSet": {"Rows": [{"Data": [{"VarCharValue": v} for v in r]} for r in rows]}}
+    if names:
+        result["ResultSet"]["ResultSetMetadata"] = {"ColumnInfo": [{"Name": n} for n in names]}
+    return result
+
+
+def test_athena_query_waits_and_reads_every_page():
+    from retail.athena import run_query
+
+    athena = FakeAthena(pages=[page([["gmv"], ["31.75"]], names=["gmv"]), page([["12.00"]])])
+    names, rows, scanned = run_query(
+        "SELECT 1", "retail", "retail_lake", athena=athena, poll_seconds=0
+    )
+    assert athena.started["WorkGroup"] == "retail"
+    assert athena.started["QueryExecutionContext"] == {"Database": "retail_lake"}
+    assert names == ["gmv"]
+    assert rows == [["31.75"], ["12.00"]]  # header row dropped, second page kept
+    assert scanned == 2_500_000
+
+
+def test_athena_query_failure_says_why():
+    from retail.athena import run_query
+
+    with pytest.raises(RuntimeError, match="failed: scan limit exceeded"):
+        run_query(
+            "SELECT 1", "retail", "retail_lake", athena=FakeAthena(state="FAILED"), poll_seconds=0
+        )
