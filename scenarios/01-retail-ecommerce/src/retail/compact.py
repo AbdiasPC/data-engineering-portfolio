@@ -18,10 +18,12 @@ Rules:
 * **Bad lines are quarantined, never dropped silently.** Lines that aren't
   valid JSON or miss required fields go to ``bronze/clickstream_rejects/``
   and are counted in the manifest.
-* **Only changed days are rewritten.** Each day's input files are
-  fingerprinted; a day whose fingerprint matches its manifest is skipped. When
-  late files arrive for a day, it is rewritten, the manifest is replaced, and
-  the old Parquet file is deleted.
+* **Only changed days are rewritten.** Raw files are write-once, so a day
+  whose file listing matches the ``source_files`` in its manifest is skipped
+  from the listing alone, without downloading anything. When late files arrive
+  for a day, its files are downloaded in parallel, the day is rewritten, the
+  manifest is replaced, and the old Parquet file is deleted. ``--force``
+  rewrites every day (for example after a raw file was replaced in place).
 
 Run it from the command line::
 
@@ -33,6 +35,8 @@ import gzip
 import hashlib
 import io
 import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -43,7 +47,9 @@ from retail.lake import MissingInfrastructure, ObjectStore, open_store
 
 BRONZE = "bronze/clickstream"
 REJECTS = "bronze/clickstream_rejects"
-COMPACTOR_VERSION = "1.0.0"
+COMPACTOR_VERSION = "1.1.0"
+DOWNLOAD_WORKERS = 16  # raw files are small; downloads are round-trip bound
+DAY_WORKERS = 8
 
 SCHEMA: dict[str, pl.DataType] = {
     "event_id": pl.String,
@@ -79,6 +85,11 @@ def _days(raw: ObjectStore) -> dict[str, list[str]]:
         if key.endswith(".json.gz"):
             days.setdefault(key.split("/", 1)[0].removeprefix("dt="), []).append(key)
     return days
+
+
+def _download(raw: ObjectStore, keys: list[str]) -> dict[str, bytes]:
+    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+        return dict(zip(keys, pool.map(raw.get, keys), strict=True))
 
 
 def _fingerprint(contents: dict[str, bytes]) -> str:
@@ -124,10 +135,13 @@ def _to_frame(rows: list[dict[str, Any]], dt: str, run_id: str, now: datetime) -
 def compact_day(raw: ObjectStore, lake: ObjectStore, dt: str, keys: list[str],
                 run_id: str, force: bool = False) -> DayResult:  # fmt: skip
     """Compact one arrival day, unless its input is unchanged since the last run."""
-    contents = {key: raw.get(key) for key in keys}
-    fingerprint = _fingerprint(contents)
     manifest_key = f"{BRONZE}/dt={dt}/_manifest.json"
     previous = json.loads(lake.get(manifest_key)) if lake.exists(manifest_key) else None
+    if previous and not force and previous.get("source_files") == sorted(keys):
+        return DayResult(dt, "unchanged", previous["row_count"], previous["rejected"], len(keys))
+
+    contents = _download(raw, keys)
+    fingerprint = _fingerprint(contents)
     if previous and previous["fingerprint"] == fingerprint and not force:
         return DayResult(dt, "unchanged", previous["row_count"], previous["rejected"], len(keys))
 
@@ -167,13 +181,33 @@ def compact_day(raw: ObjectStore, lake: ObjectStore, dt: str, keys: list[str],
     return DayResult(dt, "compacted", len(good), len(bad), len(keys))
 
 
-def compact_all(raw: ObjectStore, lake: ObjectStore, force: bool = False,
-                run_id: str | None = None) -> list[DayResult]:  # fmt: skip
-    """Compact every arrival day in the raw store that changed since the last run."""
+Report = Callable[[DayResult], None]
+
+
+def compact_all(
+    raw: ObjectStore,
+    lake: ObjectStore,
+    force: bool = False,
+    run_id: str | None = None,
+    on_result: Report | None = None,
+) -> list[DayResult]:
+    """Compact every arrival day in the raw store that changed since the last run.
+
+    Days are checked in parallel; results come back (and ``on_result`` is
+    called) in day order, as soon as each day and the ones before it are done.
+    """
     run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-    return [
-        compact_day(raw, lake, dt, keys, run_id, force) for dt, keys in sorted(_days(raw).items())
-    ]
+    days = sorted(_days(raw).items())
+    results = []
+    with ThreadPoolExecutor(max_workers=DAY_WORKERS) as pool:
+        futures = [
+            pool.submit(compact_day, raw, lake, dt, keys, run_id, force) for dt, keys in days
+        ]
+        for future in futures:
+            results.append(future.result())
+            if on_result:
+                on_result(results[-1])
+    return results
 
 
 def read_bronze(lake: ObjectStore, dt: str | None = None) -> pl.DataFrame:
@@ -199,12 +233,18 @@ def main(argv: list[str] | None = None) -> None:
         raw, lake = open_store(args.raw), open_store(args.lake)
     except MissingInfrastructure as error:
         raise SystemExit(str(error)) from error
-    results = compact_all(raw, lake, args.force)
+    results = compact_all(raw, lake, args.force, on_result=_report)
     if not results:
         print("No raw clickstream files found.")
-    for r in results:
-        rejected = f", {r.rejected} rejected" if r.rejected else ""
-        print(f"dt={r.dt}: {r.status:>9}, {r.rows:>7,} events from {r.files_in} file(s){rejected}")
+    else:
+        changed = sum(r.status == "compacted" for r in results)
+        print(f"{len(results)} day(s) checked, {changed} compacted")
+
+
+def _report(r: DayResult) -> None:
+    rejected = f", {r.rejected} rejected" if r.rejected else ""
+    line = f"dt={r.dt}: {r.status:>9}, {r.rows:>7,} events from {r.files_in} file(s){rejected}"
+    print(line, flush=True)
 
 
 if __name__ == "__main__":

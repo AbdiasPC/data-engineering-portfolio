@@ -157,7 +157,7 @@ data/lake/bronze/clickstream/dt=YYYY-MM-DD/_manifest.json
 - **Duplicates are kept:** bronze records what was delivered; silver deduplicates on `event_id`.
 - **Schema versions are unified:** version 1 events get an empty `app_version`.
 - **Bad lines are quarantined:** invalid JSON or missing required fields go to `bronze/clickstream_rejects/`, counted in the manifest, never dropped silently.
-- **Only changed days are rewritten:** each day's input files are fingerprinted. When late files arrive for a day, it's rewritten, its manifest replaced and the old Parquet file deleted. A rerun with nothing new changes nothing.
+- **Only changed days are rewritten:** raw files are write-once, so a day whose file listing matches its manifest is skipped from the listing alone, without downloading anything. When late files arrive for a day, its files are downloaded in parallel and the day is rewritten, its manifest replaced and the old Parquet file deleted. A rerun with nothing new changes nothing, and `--force` rewrites every day. Against S3 from the Dominican Republic, checking 78 days used to take about 15 minutes (downloading every file to fingerprint it); unchanged days now cost one listing each.
 
 ### Silver layer (dbt on DuckDB)
 
