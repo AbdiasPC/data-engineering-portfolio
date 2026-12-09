@@ -18,7 +18,7 @@ replay_day ─▶ wait_for_lag ─┬─▶ extract_store ─▶ load_bronze ─
 | `compact_clickstream` | Turns raw web events into bronze Parquet, in parallel with the store's branch. |
 | `build_warehouse` | `dbt build`: silver and gold, with all their tests. A failed test fails the run. |
 | `publish_silver_gold` | Copies silver and gold to the lake as Parquet and, on S3, updates the Glue tables Athena reads. Runs only after every test has passed. |
-| `monitor` | Runs after every other task, even when one failed: rolls the steps they recorded up into the run's rows in `ops_executions` (see the [scenario README](../../scenarios/01-retail-ecommerce/README.md#data-operations-monitor)), and fails if any table failed. |
+| `monitor` | Runs after every other task, even when one failed: rolls the steps they recorded up into the run's rows in `retail_executions`, in the shared `data_ops` database (see the [scenario README](../../scenarios/01-retail-ecommerce/README.md#data-operations-monitor)), and fails if any table failed. |
 | `fail_if_a_task_failed` | Runs only if a task failed, and fails the run. Airflow judges a run by its last tasks, so without it a task killed before it recorded anything could leave the run green. |
 
 Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its raw manifest; bronze loads each landed run once; dbt rebuilds from bronze; publishing overwrites each table's single file. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.

@@ -55,6 +55,8 @@ AWS_TF_PROFILE ?= portfolio-tf
 TF_AWS := platform/terraform/envs/aws
 TF_AWS_BOOTSTRAP := platform/terraform/envs/aws-bootstrap
 CATALOG_DATABASE ?= retail_lake
+# Monitoring tables of every project (retail_executions, ...): see retail/ops.py
+OPS_DATABASE ?= data_ops
 ATHENA_WORKGROUP ?= retail
 # In CI the credentials come from OIDC, not a profile: run with AWS_TF_PROFILE=
 # and AWS_STATE_BUCKET=… (the bootstrap's local state isn't there)
@@ -182,9 +184,9 @@ publish: ## Copy silver and gold to the lake as Parquet; on S3 also register the
 		--lake $(LAKE_URL) $(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
 	@$(MAKE) --no-print-directory monitor
 
-monitor: ## Roll the recorded steps up into executions (ops tables; on S3 also in the Glue catalog)
+monitor: ## Roll the recorded steps up into executions (on S3 also tables in the data_ops catalog)
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.ops summarize --lake $(LAKE_URL) \
-		$(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
+		$(if $(ON_AWS)$(FLOCI),--ops-database $(OPS_DATABASE))
 
 athena-check: ## On AWS: the reconciliation totals computed by Athena (compare with the warehouse)
 	@test -n "$(ON_AWS)" || { echo "Athena runs on AWS only: make athena-check ON_AWS=1"; exit 1; }

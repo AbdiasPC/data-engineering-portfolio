@@ -2,13 +2,16 @@
 
 Every step that moves data between layers records what it did, and a summary
 step rolls those records up into one row per execution, layer and table. Both
-live in the lake next to the data, and on S3 they're tables in the Glue
-catalog, so Athena and the dashboards read them like any other table::
+live in the lake next to the data, and on S3 they're tables in ``data_ops``,
+the Glue database every project of the portfolio shares for monitoring. Each
+project names its tables ``<project>_<table>``, so this one registers
+``retail_step_details`` and ``retail_executions``; every row also carries its
+``project``, so one query can union the projects::
 
     ops/step_details/run_date=…/<execution>__<task>__a<attempt>__<id>.parquet
     ops/executions/run_date=…/<execution>.parquet
 
-**step_details** (``ops_step_details``): one row per hop. The header columns
+**step_details** (``retail_step_details``): one row per hop. The header columns
 (``layer``, ``schema_name``, ``table_name``) name the table the hop wrote, so steps
 aggregate per execution and table; the ``source_*`` columns name what it read.
 Hops recorded:
@@ -24,7 +27,7 @@ Hops recorded:
 store's tables are in ``shop``, dbt's in the warehouse schemas ``silver`` and
 ``gold``, and the lake's in the Athena database ``retail_lake``.
 
-**executions** (``ops_executions``): one row per execution, layer, schema and
+**executions** (``retail_executions``): one row per execution, layer, schema and
 table, with its status (failed if any step failed, skipped if every step was,
 otherwise success), step counts, row totals, inputs and the first error. It's
 the baseline for alerts. A task Airflow retried counts its last attempt only;
@@ -41,7 +44,7 @@ Run it from the command line::
 
     python -m retail.ops record-dbt --lake … --run-results target/run_results.json \\
         --manifest target/manifest.json --warehouse data/warehouse/retail.duckdb --exit-code 0
-    python -m retail.ops summarize --lake … [--execution-id ID] [--catalog-database retail_lake]
+    python -m retail.ops summarize --lake … [--execution-id ID] [--ops-database data_ops]
 """
 
 import argparse
@@ -65,11 +68,15 @@ from retail.lake import ObjectStore, open_store
 STEPS = "ops/step_details"
 EXECUTIONS = "ops/executions"
 LAKE_SCHEMA = os.environ.get("CATALOG_DATABASE") or "retail_lake"  # the lake's tables in Athena
+PROJECT = "retail"  # names this project's monitoring tables: retail_executions, ...
+OPS_DATABASE = "data_ops"  # the Glue database every project's monitoring tables share
+LEGACY_TABLES = ("ops_step_details", "ops_executions")  # where they lived first, in retail_lake
 
 Ref = tuple[str, str, str]  # (layer, schema, table)
 WILDCARD: Ref = ("*", "*", "*")  # a task that failed before it knew which table
 
 STEP_SCHEMA: dict[str, pl.DataType] = {
+    "project": pl.String,
     "execution_id": pl.String,
     "step_id": pl.String,
     "attempt": pl.Int64,
@@ -100,6 +107,7 @@ STEP_SCHEMA: dict[str, pl.DataType] = {
 }
 
 EXECUTION_SCHEMA: dict[str, pl.DataType] = {
+    "project": pl.String,
     "execution_id": pl.String,
     "orchestrator": pl.String,
     "pipeline": pl.String,
@@ -203,6 +211,7 @@ class Step:
         distinct = lambda values: ", ".join(dict.fromkeys(values))  # noqa: E731 (keeps order)
         layer, schema, table = self.target
         return {
+            "project": PROJECT,
             "execution_id": ctx.execution_id,
             "step_id": self.step_id,
             "attempt": ctx.attempt,
@@ -510,6 +519,7 @@ def summarize(steps: pl.DataFrame) -> pl.DataFrame:
         .unique(maintain_order=True).str.join(", ")
     )  # fmt: skip
     out = final.sort("started_at").group_by(keys, maintain_order=True).agg(
+        pl.col("project").first(),
         pl.col("orchestrator").first(),
         pl.col("pipeline").first(),
         pl.col("task").unique(maintain_order=True).str.join(", ").alias("tasks"),
@@ -569,8 +579,8 @@ def ops_tables(store: ObjectStore) -> list:
 
     tables = []
     for name, prefix, schema in (
-        ("ops_step_details", STEPS, STEP_SCHEMA),
-        ("ops_executions", EXECUTIONS, EXECUTION_SCHEMA),
+        (f"{PROJECT}_step_details", STEPS, STEP_SCHEMA),
+        (f"{PROJECT}_executions", EXECUTIONS, EXECUTION_SCHEMA),
     ):
         days = sorted({k.split("/")[2].removeprefix("run_date=")
                        for k in store.list(f"{prefix}/") if k.endswith(".parquet")})  # fmt: skip
@@ -579,6 +589,18 @@ def ops_tables(store: ObjectStore) -> list:
             tables.append(LandingTable(name, prefix, ("run_date",), "parquet", columns,
                                        [(d,) for d in days]))  # fmt: skip
     return tables
+
+
+def retire_legacy_tables(glue, database: str = LAKE_SCHEMA) -> list[str]:
+    """Drop the first home of these tables (ops_* in the lake's database), if still there."""
+    dropped = []
+    for name in LEGACY_TABLES:
+        try:
+            glue.delete_table(DatabaseName=database, Name=name)
+            dropped.append(name)
+        except glue.exceptions.EntityNotFoundException:
+            pass
+    return dropped
 
 
 # --- command line -----------------------------------------------------------------------
@@ -613,7 +635,9 @@ def main(argv: list[str] | None = None) -> None:
     summary.add_argument("--all", action="store_true",
                          help="re-summarize every execution of the last --days")  # fmt: skip
     summary.add_argument("--days", type=int, default=2)
-    summary.add_argument("--catalog-database", help="register the ops tables in Glue (S3 only)")
+    summary.add_argument(
+        "--ops-database", help=f"Glue database for the tables, e.g. {OPS_DATABASE}"
+    )
     summary.add_argument("--fail-on-failure", action="store_true",
                          help="exit 1 if a summarized execution has a failed table")  # fmt: skip
     args = parser.parse_args(argv)
@@ -632,12 +656,15 @@ def main(argv: list[str] | None = None) -> None:
         print("nothing new to summarize")
     else:
         _report(executions)
-    if args.catalog_database:
+    if args.ops_database:
         import boto3
 
         from retail import catalog
 
-        catalog.register(lake, boto3.client("glue"), args.catalog_database, ops_tables(lake))
+        glue = boto3.client("glue")
+        catalog.register(lake, glue, args.ops_database, ops_tables(lake))
+        for name in retire_legacy_tables(glue):
+            print(f"dropped {LAKE_SCHEMA}.{name}: these tables live in {args.ops_database} now")
     if args.fail_on_failure and (executions["status"] == "failed").any():
         raise SystemExit(1)
 

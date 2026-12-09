@@ -53,6 +53,11 @@ module "retail_data" {
   allow_destroy = var.allow_destroy
 }
 
+# Monitoring tables shared by every project (retail_executions, ...)
+module "data_ops" {
+  source = "../../modules/data_ops"
+}
+
 # Athena over the gold tables that make publish writes to the lake
 module "retail_analytics" {
   source = "../../modules/retail_analytics"
@@ -71,6 +76,10 @@ output "state_url" {
 
 output "catalog_database" {
   value = module.retail_data.catalog_database
+}
+
+output "ops_database" {
+  value = module.data_ops.database
 }
 
 output "athena_workgroup" {

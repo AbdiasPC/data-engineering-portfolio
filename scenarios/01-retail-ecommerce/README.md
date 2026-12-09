@@ -222,12 +222,12 @@ Other design choices:
 
 ### Data operations monitor
 
-Every step that moves data between layers records what it did, and a summary rolls it up per run. Both are tables in the lake (and in the Glue catalog on S3), so they're queried like any other table:
+Every step that moves data between layers records what it did, and a summary rolls it up per run. Both are files in the lake under `ops/` and, on S3, tables in **`data_ops`**: a Glue database that isn't tied to this scenario, so every project in the portfolio can register its monitoring tables there. Tables are named `<project>_<table>` and every row carries its `project`, so a query can union the projects:
 
 | Table | Grain | Use |
 |---|---|---|
-| `ops_executions` | One row per execution, layer, schema and table | The baseline: did this table load in this run, how many rows, how long. Status is `failed` if any step failed, `skipped` if it ran and found nothing new, otherwise `success`. Alerts start here |
-| `ops_step_details` | One row per hop (extract, load_bronze, compact, dbt model, publish) | Diagnosis: where in the chain a table lost time or rows. Each row repeats its table's `layer`, `schema_name` and `table_name`, so it aggregates straight into its execution |
+| `retail_executions` | One row per execution, layer, schema and table | The baseline: did this table load in this run, how many rows, how long. Status is `failed` if any step failed, `skipped` if it ran and found nothing new, otherwise `success`. Alerts start here |
+| `retail_step_details` | One row per hop (extract, load_bronze, compact, dbt model, publish) | Diagnosis: where in the chain a table lost time or rows. Each row repeats its table's `layer`, `schema_name` and `table_name`, so it aggregates straight into its execution |
 
 The hops recorded, written as layer.schema.table:
 
@@ -241,16 +241,17 @@ The hops recorded, written as layer.schema.table:
 
 - **Schema is separate from layer** because they differ: the store's tables are in `shop`, dbt's in the warehouse schemas `silver` and `gold`, and the lake's in the Athena database `retail_lake`. Each row says exactly which object it's about.
 - **An execution** is one Airflow DAG run, or one `make` command (`ingest`, `transform`, `publish` each end with `make monitor`).
-- **Retries count once:** a task Airflow retried counts its last attempt in `ops_executions`; `ops_step_details` keeps every attempt.
+- **Retries count once:** a task Airflow retried counts its last attempt in `retail_executions`; `retail_step_details` keeps every attempt.
 - **Nothing new is not missing:** a step that ran and found nothing to move is recorded as `skipped`, so a table that's absent from a run means the step didn't run at all.
 - **Failures fail the run:** in Airflow, the `monitor` task runs after everything, even a failure, and fails if any table failed. A task killed before it could record anything still fails the run, through `fail_if_a_task_failed`.
 - **Monitoring never breaks the data:** if writing a record fails, the step warns and carries on.
+- **Monitoring has its own database:** analysts browsing `retail_lake` see business data only, access can be granted per database, and the data quality and cost tables will join these in `data_ops`.
 - **dbt tests aren't steps.** They go to their own data quality table, next.
 
 ```sql
 -- the last runs, table by table
 SELECT execution_id, layer, schema_name, table_name, status, rows_out, duration_seconds, first_error
-FROM retail_lake.ops_executions
+FROM data_ops.retail_executions
 WHERE run_date >= cast(current_date - interval '1' day AS varchar)
 ORDER BY started_at DESC;
 ```

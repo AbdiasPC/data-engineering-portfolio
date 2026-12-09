@@ -51,6 +51,7 @@ locals {
   table          = "arn:aws:dynamodb:${var.region}:${local.account}:table/etl_control"
   glue_catalog   = "arn:aws:glue:${var.region}:${local.account}:catalog"
   glue_database  = "arn:aws:glue:${var.region}:${local.account}:database/retail_lake"
+  ops_database   = "arn:aws:glue:${var.region}:${local.account}:database/data_ops"
   workgroup      = "arn:aws:athena:${var.region}:${local.account}:workgroup/retail"
 
   # Pull requests from this repository (GitHub gives fork PRs no token) and
@@ -142,7 +143,7 @@ data "aws_iam_policy_document" "read" {
   statement {
     sid       = "ReadCatalog"
     actions   = ["glue:GetDatabase", "glue:GetTags"]
-    resources = [local.glue_catalog, local.glue_database]
+    resources = [local.glue_catalog, local.glue_database, local.ops_database]
   }
   statement {
     sid       = "ReadWorkgroup"
@@ -172,7 +173,7 @@ data "aws_iam_policy_document" "write" {
   statement {
     sid       = "ManageCatalog"
     actions   = local.catalog_actions
-    resources = [local.glue_catalog, local.glue_database]
+    resources = [local.glue_catalog, local.glue_database, local.ops_database]
   }
   statement {
     sid       = "ManageWorkgroup"
