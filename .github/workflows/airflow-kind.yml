@@ -78,6 +78,14 @@ jobs:
           orders = con.execute("SELECT count(*) FROM gold.fact_order_fulfillment").fetchone()[0]
           print(f"gold.fact_order_fulfillment: {orders} orders")
           assert orders > 0
+          # the monitor task rolled the run's steps up into the executions table
+          import polars as pl
+          ex = pl.read_parquet("data/lake/ops/executions/*/*.parquet")
+          print(ex.select("execution_id", "layer", "table_name", "status", "rows_out"))
+          assert set(ex["orchestrator"]) == {"airflow"} and ex["execution_id"].n_unique() == 1
+          assert not (ex["status"] == "failed").any()
+          tasks = set(", ".join(ex["tasks"]).split(", "))
+          assert tasks >= {"extract", "load_bronze", "compact", "dbt", "publish"}, tasks
           PY
 
       - name: Diagnostics

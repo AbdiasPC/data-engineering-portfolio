@@ -43,6 +43,7 @@ from typing import Any
 
 import polars as pl
 
+from retail import ops
 from retail.lake import MissingInfrastructure, ObjectStore, open_store
 
 BRONZE = "bronze/clickstream"
@@ -77,6 +78,8 @@ class DayResult:
     rows: int
     rejected: int
     files_in: int
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
 
 
 def _days(raw: ObjectStore) -> dict[str, list[str]]:
@@ -135,6 +138,16 @@ def _to_frame(rows: list[dict[str, Any]], dt: str, run_id: str, now: datetime) -
 def compact_day(raw: ObjectStore, lake: ObjectStore, dt: str, keys: list[str],
                 run_id: str, force: bool = False) -> DayResult:  # fmt: skip
     """Compact one arrival day, unless its input is unchanged since the last run."""
+    try:
+        return _compact_day(raw, lake, dt, keys, run_id, force)
+    except BaseException as error:
+        ops.tag(error, *ops.CLICKSTREAM_HOP)
+        raise
+
+
+def _compact_day(raw: ObjectStore, lake: ObjectStore, dt: str, keys: list[str],
+                 run_id: str, force: bool) -> DayResult:  # fmt: skip
+    started_at = datetime.now(UTC)
     manifest_key = f"{BRONZE}/dt={dt}/_manifest.json"
     previous = json.loads(lake.get(manifest_key)) if lake.exists(manifest_key) else None
     if previous and not force and previous.get("source_files") == sorted(keys):
@@ -178,7 +191,7 @@ def compact_day(raw: ObjectStore, lake: ObjectStore, dt: str, keys: list[str],
                 lake.delete(f"{BRONZE}/dt={dt}/{old}")
         if previous.get("rejects_file") and previous["rejects_file"] != manifest["rejects_file"]:
             lake.delete(previous["rejects_file"])
-    return DayResult(dt, "compacted", len(good), len(bad), len(keys))
+    return DayResult(dt, "compacted", len(good), len(bad), len(keys), started_at, datetime.now(UTC))
 
 
 Report = Callable[[DayResult], None]
@@ -233,7 +246,16 @@ def main(argv: list[str] | None = None) -> None:
         raw, lake = open_store(args.raw), open_store(args.lake)
     except MissingInfrastructure as error:
         raise SystemExit(str(error)) from error
-    results = compact_all(raw, lake, args.force, on_result=_report)
+    recorder = ops.Recorder(lake, "compact")
+
+    def report(result: DayResult) -> None:
+        _report(result)
+        recorder.add(ops.compact_step(result))
+
+    with recorder.recording():
+        results = compact_all(raw, lake, args.force, on_result=report)
+        if not any(r.status == "compacted" for r in results):
+            recorder.add(ops.nothing_new("compact", *ops.CLICKSTREAM_HOP, recorder.started_at))
     if not results:
         print("No raw clickstream files found.")
     else:

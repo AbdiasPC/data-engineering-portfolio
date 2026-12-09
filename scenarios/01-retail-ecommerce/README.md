@@ -54,6 +54,7 @@ dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on eve
 | Orchestration ([`platform/airflow`](../../platform/airflow/)) | Airflow on a local kind cluster runs the daily pipeline, one simulated day per run | Done |
 | Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
 | BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
+| Operations monitor (`ops.py`, [below](#data-operations-monitor)) | Every hop between layers recorded as a step; rolled up into one row per execution and table, with failures failing the run. In the lake and the Glue catalog | Done |
 | Cloud window ([case study](#on-aws-case-study)) | The lake, state, catalog and Athena on real AWS, built by Terraform; the dashboards run on Athena and match local to the cent. Redshift and Amazon Quick were evaluated and left out, with the reasons | Done |
 | CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Next |
 
@@ -218,6 +219,41 @@ Other design choices:
 - **Aggregates store only additive measures.** Ratios (average order value, conversion rate, late-delivery rate) are computed in the dashboard from sums, never averaged twice.
 - **Reference data as dbt seeds:** Brazilian states to regions, and UTM source and medium to channel groups (`dbt/seeds`, schema `reference`).
 - **Tests:** keys and relationships between facts and dimensions, GMV and voucher spend reconciled with silver, no overlapping product versions and exactly one current one, aggregates that add up to the facts, and a warning for orders whose raw milestones are out of order.
+
+### Data operations monitor
+
+Every step that moves data between layers records what it did, and a summary rolls it up per run. Both are tables in the lake (and in the Glue catalog on S3), so they're queried like any other table:
+
+| Table | Grain | Use |
+|---|---|---|
+| `ops_executions` | One row per execution, layer, schema and table | The baseline: did this table load in this run, how many rows, how long. Status is `failed` if any step failed, `skipped` if it ran and found nothing new, otherwise `success`. Alerts start here |
+| `ops_step_details` | One row per hop (extract, load_bronze, compact, dbt model, publish) | Diagnosis: where in the chain a table lost time or rows. Each row repeats its table's `layer`, `schema_name` and `table_name`, so it aggregates straight into its execution |
+
+The hops recorded, written as layer.schema.table:
+
+| Task | From | To |
+|---|---|---|
+| `extract` | `source.shop.orders` | `raw.retail_lake.raw_orders` |
+| `load_bronze` | `raw.retail_lake.raw_orders` | `bronze.retail_lake.bronze_orders` |
+| `compact` | `raw.retail_lake.raw_clickstream` | `bronze.retail_lake.bronze_clickstream` (one step per arrival day rewritten) |
+| `dbt` | the bronze tables and models it reads | `silver.silver.silver_orders`, `gold.gold.fact_order_items`, … |
+| `publish` | `gold.gold.fact_order_items` | `gold.retail_lake.fact_order_items` |
+
+- **Schema is separate from layer** because they differ: the store's tables are in `shop`, dbt's in the warehouse schemas `silver` and `gold`, and the lake's in the Athena database `retail_lake`. Each row says exactly which object it's about.
+- **An execution** is one Airflow DAG run, or one `make` command (`ingest`, `transform`, `publish` each end with `make monitor`).
+- **Retries count once:** a task Airflow retried counts its last attempt in `ops_executions`; `ops_step_details` keeps every attempt.
+- **Nothing new is not missing:** a step that ran and found nothing to move is recorded as `skipped`, so a table that's absent from a run means the step didn't run at all.
+- **Failures fail the run:** in Airflow, the `monitor` task runs after everything, even a failure, and fails if any table failed. A task killed before it could record anything still fails the run, through `fail_if_a_task_failed`.
+- **Monitoring never breaks the data:** if writing a record fails, the step warns and carries on.
+- **dbt tests aren't steps.** They go to their own data quality table, next.
+
+```sql
+-- the last runs, table by table
+SELECT execution_id, layer, schema_name, table_name, status, rows_out, duration_seconds, first_error
+FROM retail_lake.ops_executions
+WHERE run_date >= cast(current_date - interval '1' day AS varchar)
+ORDER BY started_at DESC;
+```
 
 ### Why the store database isn't partitioned
 

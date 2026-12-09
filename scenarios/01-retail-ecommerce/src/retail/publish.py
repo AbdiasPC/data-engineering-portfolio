@@ -33,14 +33,16 @@ import argparse
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import boto3
 import duckdb
 from botocore.exceptions import ClientError
 
-from retail import catalog
+from retail import catalog, ops
 from retail.lake import MissingInfrastructure, ObjectStore, S3Store, open_store
 
 LAYERS = ("silver", "gold")  # warehouse schema = folder in the lake
@@ -169,11 +171,22 @@ def check_database(glue, database: str) -> None:
         ) from error
 
 
+@dataclass(frozen=True)
+class Published:
+    layer: str
+    table: str
+    rows: int
+    bytes: int
+    started_at: datetime
+    ended_at: datetime
+
+
 def publish(
     warehouse: str | Path,
     store: ObjectStore,
     catalog_database: str | None = None,
     glue=None,
+    on_table: Callable[["Published"], None] | None = None,
 ) -> dict[str, int]:
     """Copy every silver and gold table to the lake and, on S3, register it in Glue.
 
@@ -192,16 +205,24 @@ def publish(
             raise RuntimeError("no tables in schema 'gold': run the transform first")
         published = {}
         for layer, table in tables:
-            columns = table_columns(con, table, layer)
-            store.put(table_key(table, layer), export_table(con, table, columns, layer))
-            rows = con.execute(f'SELECT count(*) FROM {layer}."{table}"').fetchone()[0]
-            published[table] = rows
-            status = ""
-            if on_s3 and catalog_database:
-                location = f"s3://{store.bucket}/{store._key(f'{layer}/{table}')}/"
-                status = register_table(
-                    glue, catalog_database, glue_table_input(table, columns, location, layer)
-                )
+            started_at = datetime.now(UTC)
+            try:
+                columns = table_columns(con, table, layer)
+                body = export_table(con, table, columns, layer)
+                store.put(table_key(table, layer), body)
+                rows = con.execute(f'SELECT count(*) FROM {layer}."{table}"').fetchone()[0]
+                published[table] = rows
+                status = ""
+                if on_s3 and catalog_database:
+                    location = f"s3://{store.bucket}/{store._key(f'{layer}/{table}')}/"
+                    status = register_table(
+                        glue, catalog_database, glue_table_input(table, columns, location, layer)
+                    )
+            except BaseException as error:
+                ops.tag(error, *ops.publish_target(layer, table), started_at=started_at)
+                raise
+            if on_table:
+                on_table(Published(layer, table, rows, len(body), started_at, datetime.now(UTC)))
             print(f"{layer}.{table}: {rows} rows{f', catalog table {status}' if status else ''}")
         if on_s3 and catalog_database:  # raw and bronze: tables over the runs already there
             catalog.register(store, glue, catalog_database)
@@ -222,7 +243,13 @@ def main() -> None:
     args = parser.parse_args()
     try:
         store = open_store(args.lake)
-        tables = publish(args.warehouse, store, args.catalog_database)
+    except MissingInfrastructure as error:
+        raise SystemExit(f"Missing infrastructure: {error}") from None
+    recorder = ops.Recorder(store, "publish")
+    try:
+        with recorder.recording():
+            tables = publish(args.warehouse, store, args.catalog_database,
+                             on_table=recorder.collect(ops.publish_step))  # fmt: skip
     except MissingInfrastructure as error:
         raise SystemExit(f"Missing infrastructure: {error}") from None
     print(f"Published {len(tables)} silver and gold tables to {store.url}/")

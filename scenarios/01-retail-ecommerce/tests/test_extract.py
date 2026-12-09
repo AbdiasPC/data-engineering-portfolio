@@ -417,3 +417,40 @@ def test_a_crash_mid_load_is_redone_next_time(conn, lake, local_state):
     with pytest.raises(OSError):
         load_run(Flaky(lake.root), result.prefix)
     assert load_run(lake, result.prefix).status == "loaded"
+
+
+@pytest.mark.postgres
+def test_every_hop_is_recorded_for_the_operations_monitor(conn, database_url, tmp_path,
+                                                          monkeypatch):  # fmt: skip
+    from retail import load_bronze, ops
+    from retail.extract import main as extract_main
+
+    url = f"file://{tmp_path / 'lake'}"
+    monkeypatch.setenv("RETAIL_EXECUTION_ID", "make-1")
+    extract_main(["--database-url", database_url, "--lake", url,
+                  "--state", f"file://{tmp_path / 'state'}"])  # fmt: skip
+    load_bronze.main(["--lake", url])
+    lake = LocalStore(tmp_path / "lake")
+    steps = ops.read_steps(lake, ops.step_keys(lake, execution_id="make-1"))
+    tables = set(load_config())
+    extract = steps.filter(pl.col("task") == "extract")
+    assert set(extract["table_name"]) == {f"raw_{t}" for t in tables}
+    assert set(extract["source_schema"]) == {"shop"} and set(extract["status"]) == {"success"}
+    for row in extract.iter_rows(named=True):
+        manifest = json.loads(lake.get(
+            f"raw/rds/{row['source_table']}/{row['partition']}/run_id={row['run_id']}/_manifest.json"
+        ))  # fmt: skip
+        assert row["rows_out"] == manifest["row_count"] and row["bytes_out"] == manifest["bytes"]
+        assert row["watermark_to"] is not None
+    loaded = steps.filter(pl.col("task") == "load_bronze")
+    assert set(loaded["table_name"]) == {f"bronze_{t}" for t in tables}
+    assert loaded["rows_out"].sum() == extract["rows_out"].sum()
+
+    monkeypatch.setenv("RETAIL_EXECUTION_ID", "make-2")  # nothing new to load
+    load_bronze.main(["--lake", url])
+    again = ops.read_steps(lake, ops.step_keys(lake, execution_id="make-2"))
+    assert set(again["status"]) == {"skipped"} and again.height == len(tables)
+
+    executions = ops.summarize(steps)
+    assert executions.height == 2 * len(tables)
+    assert set(executions["status"]) == {"success"}

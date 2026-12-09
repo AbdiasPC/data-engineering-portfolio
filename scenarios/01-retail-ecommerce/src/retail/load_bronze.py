@@ -28,11 +28,14 @@ import base64
 import gzip
 import io
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import polars as pl
 
+from retail import ops
+from retail.extract import load_config
 from retail.lake import MissingInfrastructure, ObjectStore, open_store
 
 RAW = "raw/rds"
@@ -49,6 +52,8 @@ class LoadResult:
     raw_bytes: int
     bronze_bytes: int
     prefix: str
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
 
 
 def decode_schema(encoded: str) -> dict[str, pl.DataType]:
@@ -98,6 +103,7 @@ def landed_runs(lake: ObjectStore, table: str | None = None) -> list[str]:
 
 
 def load_run(lake: ObjectStore, raw_prefix: str, rebuild: bool = False) -> LoadResult:
+    started_at = datetime.now(UTC)
     manifest = json.loads(lake.get(f"{raw_prefix}/_manifest.json"))
     bronze_prefix = BRONZE + raw_prefix.removeprefix(RAW)
     table, run_id = manifest["table"], manifest["run_id"]
@@ -139,16 +145,30 @@ def load_run(lake: ObjectStore, raw_prefix: str, rebuild: bool = False) -> LoadR
         "loader_version": LOADER_VERSION,
     }
     lake.put(f"{bronze_prefix}/_manifest.json", json.dumps(bronze_manifest, indent=2).encode())
-    return LoadResult(table, run_id, "loaded", rows, manifest.get("bytes", 0), size, bronze_prefix)
+    return LoadResult(table, run_id, "loaded", rows, manifest.get("bytes", 0), size,
+                      bronze_prefix, started_at, datetime.now(UTC))  # fmt: skip
 
 
 def load_all(
-    lake: ObjectStore, tables: list[str] | None = None, rebuild: bool = False
+    lake: ObjectStore,
+    tables: list[str] | None = None,
+    rebuild: bool = False,
+    on_result: Callable[[LoadResult], None] | None = None,
 ) -> list[LoadResult]:
     runs = []
     for table in tables or [None]:
         runs.extend(landed_runs(lake, table))
-    return [load_run(lake, prefix, rebuild) for prefix in runs]
+    results = []
+    for prefix in runs:
+        started_at = datetime.now(UTC)
+        try:
+            results.append(load_run(lake, prefix, rebuild))
+        except BaseException as error:
+            ops.tag(error, *ops.load_target(prefix.split("/")[2]), started_at=started_at)
+            raise
+        if on_result:
+            on_result(results[-1])
+    return results
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -165,7 +185,15 @@ def main(argv: list[str] | None = None) -> None:
         lake = open_store(args.lake)
     except MissingInfrastructure as error:
         raise SystemExit(str(error)) from error
-    results = load_all(lake, args.tables.split(",") if args.tables else None, args.rebuild)
+    recorder = ops.Recorder(lake, "load_bronze")
+    with recorder.recording():
+        tables = args.tables.split(",") if args.tables else None
+        results = load_all(lake, tables, args.rebuild, on_result=recorder.collect(ops.load_step))
+        loaded_tables = {r.table for r in results if r.status == "loaded"}
+        for table in tables or load_config():  # ran, found nothing new: skipped, not missing
+            if table not in loaded_tables:
+                target, inputs = ops.load_target(table)
+                recorder.add(ops.nothing_new("load_bronze", target, inputs, recorder.started_at))
     loaded = [r for r in results if r.status == "loaded"]
     for r in loaded:
         print(f"{r.table:>22}: {r.rows:>8,} rows  -> {r.prefix}")

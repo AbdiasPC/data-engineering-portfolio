@@ -155,9 +155,14 @@ def _location(store: S3Store, prefix: str) -> str:
 
 def table_input(store: S3Store, table: LandingTable) -> dict:
     layer = table.name.split("_", 1)[0]
+    description = (
+        f"Data operations monitor: {table.prefix}/ (see retail.ops)."
+        if layer == "ops"
+        else f"{layer.capitalize()} layer: {table.prefix}/ (finished runs only)."
+    )
     return {
         "Name": table.name,
-        "Description": f"{layer.capitalize()} layer: {table.prefix}/ (finished runs only).",
+        "Description": description,
         "TableType": "EXTERNAL_TABLE",
         "PartitionKeys": [{"Name": k, "Type": "string"} for k in table.partition_keys],
         "Parameters": {
@@ -182,13 +187,14 @@ def _existing_partitions(glue, database: str, name: str) -> set[tuple[str, ...]]
     return found
 
 
-def register(store: S3Store, glue, database: str) -> dict[str, int]:
-    """Create or update every raw and bronze table; add its new partitions.
+def register(store: S3Store, glue, database: str,
+             tables: list[LandingTable] | None = None) -> dict[str, int]:  # fmt: skip
+    """Create or update every raw and bronze table (or ``tables``); add its new partitions.
 
     Returns the number of partitions added per table.
     """
     added = {}
-    for table in landing_tables(store):
+    for table in landing_tables(store) if tables is None else tables:
         spec = table_input(store, table)
         try:
             glue.create_table(DatabaseName=database, TableInput=spec)

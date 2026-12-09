@@ -5,6 +5,7 @@ that day through every layer of the lake (raw, bronze, silver, gold):
 
     replay_day -> wait_for_lag -> extract_store -> load_bronze -> build_warehouse
                                 -> compact_clickstream ------->   -> publish_silver_gold
+                                                                 -> monitor
 
 * ``replay_day`` writes the day's orders, status changes, reviews and price
   changes into the store database, and lands the day's web events in the
@@ -21,6 +22,11 @@ that day through every layer of the lake (raw, bronze, silver, gold):
   Parquet and, on S3, updates their tables in the Glue catalog, so Athena and
   the dashboards on it see the new day. It runs only after every dbt test has
   passed.
+* ``monitor`` runs whatever happened before it: it rolls the steps every task
+  recorded (``retail.ops``) up into the run's rows in the executions table,
+  and fails if any table failed. ``fail_if_a_task_failed`` makes the run fail
+  when a task failed without getting to record it (killed, out of memory):
+  Airflow judges a run by its last tasks, and ``monitor`` alone could succeed.
 
 Every step is safe to retry: a replay day is applied once, all or nothing;
 web event files are rewritten byte for byte; the extraction commits its
@@ -36,6 +42,7 @@ from datetime import datetime, timedelta
 
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.sdk import DAG
+from airflow.task.trigger_rule import TriggerRule
 
 FINISHED = 99  # retail.replay --finished-exit-code: the replay window is over
 
@@ -56,6 +63,8 @@ CATALOG = os.environ.get("RETAIL_CATALOG_DATABASE", "retail_lake")  # Glue, S3 l
 # session's short-lived keys into its own environment first. boto3 steps read
 # the session (AWS_PROFILE) directly.
 LOAD_KEYS = f'eval "$({BIN}/python -m retail.awscreds)" && ' if ON_S3 else ""
+
+DBT_TARGET = "/tmp/dbt/target"  # dbt's build artifacts, not in the (read-only) project folder
 
 # The connection string is read by the shell at run time, never rendered into
 # the task's command, so the password doesn't show up in the Airflow UI.
@@ -108,18 +117,22 @@ with DAG(
         ),
     )
 
+    # dbt's models and seeds are recorded for the monitor whether the build passed or not
     build_warehouse = BashOperator(
         task_id="build_warehouse",
         bash_command=(
-            f"mkdir -p {DATA}/warehouse && {LOAD_KEYS}"
-            f"{BIN}/dbt build --project-dir {DBT_DIR} --profiles-dir {DBT_DIR}"
+            f"rm -f {DBT_TARGET}/run_results.json && mkdir -p {DATA}/warehouse && {LOAD_KEYS}"
+            f"{BIN}/dbt build --project-dir {DBT_DIR} --profiles-dir {DBT_DIR}; status=$?; "
+            f"{BIN}/python -m retail.ops record-dbt --lake {LAKE_URL}"
+            f" --run-results {DBT_TARGET}/run_results.json --manifest {DBT_TARGET}/manifest.json"
+            f" --warehouse {DATA}/warehouse/retail.duckdb --exit-code $status; exit $status"
         ),
         env={
             "DBT_TARGET": "s3" if ON_S3 else "local",
             "LAKE_PATH": LAKE_URL if ON_S3 else LAKE_URL.removeprefix("file://"),
             "WAREHOUSE_PATH": f"{DATA}/warehouse/retail.duckdb",
             # dbt writes its build artifacts here, not into the (read-only) project folder
-            "DBT_TARGET_PATH": "/tmp/dbt/target",
+            "DBT_TARGET_PATH": DBT_TARGET,
             "DBT_LOG_PATH": "/tmp/dbt/logs",
             "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
         },
@@ -134,6 +147,27 @@ with DAG(
         ),
     )
 
+    monitor = BashOperator(
+        task_id="monitor",
+        bash_command=(
+            f"{BIN}/python -m retail.ops summarize --lake {LAKE_URL}"
+            ' --execution-id "$AIRFLOW_CTX_DAG_RUN_ID" --fail-on-failure'
+            + (f" --catalog-database {CATALOG}" if ON_S3 else "")
+        ),
+        trigger_rule=TriggerRule.ALL_DONE,  # after a failure too: that's when it matters
+    )
+
+    fail_if_a_task_failed = BashOperator(
+        task_id="fail_if_a_task_failed",
+        bash_command="echo 'a task failed: see its log and the executions table'; exit 1",
+        trigger_rule=TriggerRule.ONE_FAILED,  # skipped when nothing failed
+        retries=0,
+    )
+
+    pipeline = [replay_day, wait_for_lag, extract_store, compact_clickstream, load_bronze,
+                build_warehouse, publish_silver_gold]  # fmt: skip
     replay_day >> wait_for_lag >> [extract_store, compact_clickstream]
     extract_store >> load_bronze
     [load_bronze, compact_clickstream] >> build_warehouse >> publish_silver_gold
+    pipeline >> monitor
+    pipeline >> fail_if_a_task_failed
