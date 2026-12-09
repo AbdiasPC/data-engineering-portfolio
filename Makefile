@@ -28,6 +28,15 @@ FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=$(FLOCI_ENDPOINT) AWS_ACCESS_KEY_ID=t
 	DUCKDB_S3_ENDPOINT=$(patsubst http://%,%,$(FLOCI_ENDPOINT)) DUCKDB_S3_URL_STYLE=path \
 	DUCKDB_S3_USE_SSL=false,)
 
+# Data operations monitor: every step of one make command is one execution
+# (Airflow uses its DAG run instead). See retail/ops.py.
+ifndef RETAIL_EXECUTION_ID
+RETAIL_EXECUTION_ID := make-$(shell date -u +%Y%m%dT%H%M%S)-$(shell od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+endif
+export RETAIL_EXECUTION_ID
+export RETAIL_ORCHESTRATOR ?= make
+REGION_ENV = $(if $(ON_AWS),AWS_DEFAULT_REGION=$(AWS_REGION))
+
 # Local warehouse built by dbt from the lake (silver and gold)
 WAREHOUSE_PATH ?= $(CURDIR)/data/warehouse/retail.duckdb
 DBT_DIR := scenarios/01-retail-ecommerce/dbt
@@ -52,7 +61,7 @@ ATHENA_WORKGROUP ?= retail
 AWS_TF_ENV = $(if $(AWS_TF_PROFILE),AWS_PROFILE=$(AWS_TF_PROFILE)) TF_VAR_region=$(AWS_REGION)
 AWS_STATE_BUCKET ?=
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract load-bronze compact ingest transform publish athena-check floci-up floci-down
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract load-bronze compact ingest transform publish monitor athena-check floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
@@ -157,14 +166,25 @@ compact: ## Compact raw web events into bronze Parquet (only days that changed)
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.compact --raw $(LAKE_URL)/raw/clickstream --lake $(LAKE_URL)
 
 ingest: extract load-bronze compact ## Raw landing, then bronze: store extracts and web events
+	@$(MAKE) --no-print-directory monitor
 
 transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
-	$(AWS_RUN_ENV) $(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+	rm -f $(DBT_DIR)/target/run_results.json
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR); \
+	status=$$?; $(REGION_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.ops record-dbt --lake $(LAKE_URL) \
+		--run-results $(DBT_DIR)/target/run_results.json --manifest $(DBT_DIR)/target/manifest.json \
+		--warehouse $(WAREHOUSE_PATH) --exit-code $$status; exit $$status
+	@$(MAKE) --no-print-directory monitor
 
 publish: ## Copy silver and gold to the lake as Parquet; on S3 also register them in the Glue catalog
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.publish --warehouse $(WAREHOUSE_PATH) \
 		--lake $(LAKE_URL) $(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
+	@$(MAKE) --no-print-directory monitor
+
+monitor: ## Roll the recorded steps up into executions (ops tables; on S3 also in the Glue catalog)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.ops summarize --lake $(LAKE_URL) \
+		$(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
 
 athena-check: ## On AWS: the reconciliation totals computed by Athena (compare with the warehouse)
 	@test -n "$(ON_AWS)" || { echo "Athena runs on AWS only: make athena-check ON_AWS=1"; exit 1; }

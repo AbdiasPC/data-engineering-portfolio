@@ -116,6 +116,18 @@ jobs:
           parts = glue.get_partitions(DatabaseName="retail_lake", TableName="bronze_orders")["Partitions"]
           assert len(parts) >= 2, parts
           print(f"{len(gold)} gold files published, {len(names)} tables in the catalog")
+          # the operations monitor: every hop recorded, rolled up per execution and table
+          import io, polars as pl
+          assert {"ops_step_details", "ops_executions"} <= names, names
+          s3 = boto3.client("s3", **aws)
+          read = lambda k: pl.read_parquet(io.BytesIO(s3.get_object(Bucket="retail-lake", Key=k)["Body"].read()))
+          ex = pl.concat([read(k) for k in keys if k.startswith("ops/executions/")])
+          assert not (ex["status"] == "failed").any(), ex.filter(pl.col("status") == "failed")
+          assert {"raw_orders", "bronze_orders", "bronze_clickstream", "silver_orders",
+                  "fact_order_items"} <= set(ex["table_name"]), set(ex["table_name"])
+          tasks = set(", ".join(ex["tasks"]).split(", "))
+          assert tasks >= {"extract", "load_bronze", "compact", "dbt", "publish"}, tasks
+          print(f"{ex['execution_id'].n_unique()} executions, {ex.height} table rows in the monitor")
           PY
 
       - name: Terraform still matches what exists (no drift)

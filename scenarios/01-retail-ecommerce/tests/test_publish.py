@@ -282,3 +282,25 @@ def test_raw_columns_survive_an_empty_newest_run(aws):
              buffer.getvalue())  # fmt: skip
     tables = {t.name: t for t in landing_tables(lake)}
     assert [c for c, _ in tables["raw_sellers"].columns] == ["seller_id", "city"]
+
+
+def test_publishing_records_one_step_per_table_for_the_monitor(tmp_path, warehouse, monkeypatch):
+    from retail import ops
+    from retail.publish import main
+
+    monkeypatch.setenv("RETAIL_EXECUTION_ID", "make-1")
+    monkeypatch.setattr("sys.argv", ["publish", "--warehouse", str(warehouse),
+                                     "--lake", f"file://{tmp_path / 'lake'}"])  # fmt: skip
+    main()
+    lake = LocalStore(tmp_path / "lake")
+    steps = ops.read_steps(lake, ops.step_keys(lake, execution_id="make-1"))
+    rows = {r["table_name"]: r for r in steps.iter_rows(named=True)}
+    assert set(rows) == {"silver_orders", "dim_date", "fact_order_items"}
+    fact = rows["fact_order_items"]
+    assert (fact["layer"], fact["schema_name"], fact["source_schema"]) == (
+        "gold",
+        "retail_lake",
+        "gold",
+    )
+    assert fact["rows_out"] == 2 and fact["bytes_out"] > 0
+    assert rows["silver_orders"]["layer"] == "silver"

@@ -442,3 +442,25 @@ def test_dbt_project_parses_without_a_lake(tmp_path):
     assert set(SILVER_FOR.values()) | {"silver_clickstream_events", "silver_sessions",
                                        "silver_products_history"} <= models  # fmt: skip
     assert models >= GOLD_MODELS
+
+
+@pytest.mark.postgres
+def test_dbt_steps_come_from_the_real_run_results(built):
+    """Every model and seed of the build is a step, with the lake or warehouse tables it read."""
+    from retail import ops
+
+    con, store, _ = built
+    target = store["lake"].parent / "target"
+    steps = ops.dbt_steps(json.loads((target / "run_results.json").read_text()),
+                          json.loads((target / "manifest.json").read_text()))  # fmt: skip
+    built_tables = {(s, t) for s, t in con.execute(
+        "SELECT table_schema, table_name FROM information_schema.tables "
+        "WHERE table_schema IN ('silver', 'gold', 'reference')").fetchall()}  # fmt: skip
+    assert {(s.target[1], s.target[2]) for s in steps} == built_tables
+    assert {s.status for s in steps} == {"success"}
+    by_name = {s.target[2]: s for s in steps}
+    assert by_name["silver_orders"].inputs == [("bronze", "retail_lake", "bronze_orders")]
+    assert ("bronze", "retail_lake", "bronze_clickstream") in by_name[
+        "silver_clickstream_events"].inputs  # fmt: skip
+    assert ("silver", "silver", "silver_orders") in by_name["fact_order_fulfillment"].inputs
+    assert all(s.started_at and s.ended_at for s in steps)

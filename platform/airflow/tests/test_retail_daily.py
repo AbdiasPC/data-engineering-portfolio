@@ -14,6 +14,10 @@ from airflow.dag_processing.dagbag import DagBag
 AIRFLOW_DIR = Path(__file__).resolve().parents[1]
 REPO = AIRFLOW_DIR.parents[1]
 TABLES_TOML = REPO / "scenarios/01-retail-ecommerce/src/retail/config/tables.toml"
+PIPELINE = {
+    "replay_day", "wait_for_lag", "extract_store", "compact_clickstream",
+    "load_bronze", "build_warehouse", "publish_silver_gold",
+}  # fmt: skip
 
 
 @pytest.fixture(scope="module")
@@ -33,6 +37,8 @@ def test_the_pipeline_runs_in_order(dag):
         "load_bronze": {"extract_store"},
         "build_warehouse": {"load_bronze", "compact_clickstream"},
         "publish_silver_gold": {"build_warehouse"},
+        "monitor": PIPELINE,
+        "fail_if_a_task_failed": PIPELINE,
     }
 
 
@@ -69,7 +75,33 @@ def test_the_database_password_is_never_in_a_command(dag):
 
 
 def test_every_step_retries(dag):
-    assert all(task.retries >= 1 for task in dag.tasks)
+    assert all(task.retries >= 1 for task in dag.tasks if task.task_id != "fail_if_a_task_failed")
+
+
+def test_the_monitor_runs_after_everything_even_a_failure(dag):
+    monitor = dag.get_task("monitor")
+    assert monitor.trigger_rule == "all_done"
+    assert "retail.ops summarize" in monitor.bash_command
+    assert '--execution-id "$AIRFLOW_CTX_DAG_RUN_ID" --fail-on-failure' in monitor.bash_command
+    assert "--catalog-database" not in monitor.bash_command  # folder lake: no Glue
+
+
+def test_a_failed_task_fails_the_run_even_when_the_monitor_succeeds(dag):
+    watcher = dag.get_task("fail_if_a_task_failed")
+    assert watcher.trigger_rule == "one_failed" and watcher.retries == 0
+    leaves = {t.task_id for t in dag.tasks if not t.downstream_task_ids}
+    assert leaves == {"monitor", "fail_if_a_task_failed"}
+
+
+def test_dbt_is_recorded_whether_the_build_passed_or_not(dag):
+    command = dag.get_task("build_warehouse").bash_command
+    assert command.startswith("rm -f /tmp/dbt/target/run_results.json")  # never last run's
+    build, record = command.split("; status=$?; ")
+    assert "dbt build" in build
+    assert "retail.ops record-dbt" in record and record.endswith(
+        "--exit-code $status; exit $status"
+    )
+    assert dag.get_task("build_warehouse").env["DBT_TARGET_PATH"] == "/tmp/dbt/target"
 
 
 def test_the_deployment_sets_what_the_dag_reads():
@@ -124,6 +156,7 @@ def test_on_an_s3_lake_dbt_gets_keys_and_gold_is_cataloged(monkeypatch):
     assert 'eval "$(' in build.bash_command and "retail.awscreds" in build.bash_command
     assert build.env["DBT_TARGET"] == "s3"
     assert "--catalog-database retail_lake" in dag.get_task("publish_silver_gold").bash_command
+    assert "--catalog-database retail_lake" in dag.get_task("monitor").bash_command
 
 
 def test_a_local_lake_needs_no_keys(dag):

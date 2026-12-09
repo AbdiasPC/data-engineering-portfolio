@@ -38,6 +38,7 @@ import io
 import json
 import tomllib
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib import resources
@@ -46,6 +47,7 @@ import polars as pl
 import psycopg
 from psycopg import sql
 
+from retail import ops
 from retail.lake import MissingInfrastructure, ObjectStore, open_store
 from retail.state import LockedError, WatermarkState, open_state
 
@@ -93,6 +95,9 @@ class RunResult:
     wm_from: datetime
     wm_to: datetime
     prefix: str
+    bytes: int = 0
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
 
 
 def _pages(conn: psycopg.Connection, cfg: TableConfig, wm_from: datetime, wm_to: datetime):
@@ -166,6 +171,7 @@ def extract_table(
     the same value to every table so they share one cutoff.
     """
     run_id = run_id or uuid.uuid4().hex
+    started_at = datetime.now(UTC)
     watermark = state.acquire(cfg.name, run_id)
     try:
         if now is None:
@@ -212,7 +218,8 @@ def extract_table(
     except BaseException:
         state.release(cfg.name, run_id)
         raise
-    return RunResult(cfg.name, run_id, total, len(files), wm_from, wm_to, prefix)
+    return RunResult(cfg.name, run_id, total, len(files), wm_from, wm_to, prefix,
+                     size, started_at, datetime.now(UTC))  # fmt: skip
 
 
 def extract_all(
@@ -222,6 +229,7 @@ def extract_all(
     tables: list[str] | None = None,
     full: bool = False,
     config: dict[str, TableConfig] | None = None,
+    on_result: Callable[[RunResult], None] | None = None,
 ) -> list[RunResult]:
     config = config or load_config()
     names = tables or list(config)
@@ -232,7 +240,17 @@ def extract_all(
     # seconds apart could put a store transaction inside one table's window
     # and outside the next one's, e.g. an order's items without the order.
     now = conn.execute("SELECT now()").fetchone()[0]
-    return [extract_table(conn, config[name], state, lake, full=full, now=now) for name in names]
+    results = []
+    for name in names:
+        started_at = datetime.now(UTC)
+        try:
+            results.append(extract_table(conn, config[name], state, lake, full=full, now=now))
+        except BaseException as error:
+            ops.tag(error, *ops.extract_target(name), started_at=started_at)
+            raise
+        if on_result:
+            on_result(results[-1])
+    return results
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -245,11 +263,15 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     tables = args.tables.split(",") if args.tables else None
-    with psycopg.connect(args.database_url, autocommit=True) as conn:
+    try:
+        lake = open_store(args.lake)
+    except MissingInfrastructure as error:
+        raise SystemExit(str(error)) from error
+    recorder = ops.Recorder(lake, "extract")
+    with recorder.recording(), psycopg.connect(args.database_url, autocommit=True) as conn:
         try:
-            results = extract_all(
-                conn, open_state(args.state), open_store(args.lake), tables, args.full
-            )
+            results = extract_all(conn, open_state(args.state), lake, tables, args.full,
+                                  on_result=recorder.collect(ops.extract_step))  # fmt: skip
         except LockedError as error:
             raise SystemExit(f"another extraction is running: {error}") from error
         except MissingInfrastructure as error:
