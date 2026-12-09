@@ -81,6 +81,25 @@ def _partition_values(key: str, prefix: str, depth: int) -> tuple[str, ...]:
     return tuple(p.split("=", 1)[1] for p in parts)
 
 
+def _bronze_schema(store, keys: list[str], prefix: str) -> dict:
+    parquet = sorted(k for k in keys if k.startswith(prefix + "/") and k.endswith(".parquet"))
+    return pl.read_parquet_schema(io.BytesIO(store.get(parquet[-1]))) if parquet else {}
+
+
+def _raw_columns(store, keys: list[str], table: str, manifests: list[str]) -> list[str]:
+    """The store's columns: from the newest manifest that recorded them, else from bronze.
+
+    Runs of the same day sort by their random run id, and an empty run from
+    before columns were always recorded has none, so newest-first until found.
+    """
+    for key in reversed(manifests):
+        columns = json.loads(store.get(key)).get("columns")
+        if columns:
+            return columns
+    schema = _bronze_schema(store, keys, f"bronze/rds/{table}")
+    return [c for c in schema if not c.startswith("_")]
+
+
 def landing_tables(store) -> list[LandingTable]:
     """Every raw and bronze table in the lake, with its finished partitions."""
     keys = store.list("raw/") + store.list("bronze/")
@@ -98,16 +117,9 @@ def landing_tables(store) -> list[LandingTable]:
             if not manifests:
                 continue
             if layer == "raw":
-                columns = json.loads(store.get(manifests[-1])).get("columns") or []
-                cols = [(c, "string") for c in columns]
+                cols = [(c, "string") for c in _raw_columns(store, keys, table, manifests)]
             else:
-                parquet = sorted(
-                    k for k in keys if k.startswith(prefix + "/") and k.endswith(".parquet")
-                )
-                schema = (
-                    pl.read_parquet_schema(io.BytesIO(store.get(parquet[-1]))) if parquet else {}
-                )
-                cols = [(c, glue_type(t)) for c, t in schema.items()]
+                cols = [(c, glue_type(t)) for c, t in _bronze_schema(store, keys, prefix).items()]
             if not cols:
                 continue
             tables.append(LandingTable(
