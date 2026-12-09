@@ -9,6 +9,7 @@ with orders as (
         o.purchased_at
     from {{ ref('silver_orders') }} as o
     join {{ ref('silver_customers') }} as c using (customer_id)
+    where not o.is_deleted  -- same orders as the facts
 ),
 latest as (
     select *

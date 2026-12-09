@@ -8,7 +8,7 @@ Each project starts from a business problem, not a tool. A shared simulator gene
 
 | # | Project | Market | Business problem | Status |
 |---|---|---|---|---|
-| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Built locally and on AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)), with Terraform applied from CI |
+| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue and delivery metrics while orders keep changing after purchase | Built locally and on AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)), with Terraform applied from CI |
 | 02 | [Payments settlement](scenarios/02-payments-settlement/) | Payments / financial services | Reconcile every sale to a payout; catch fee leakage and chargebacks | Planned |
 | 03 | [SaaS revenue](scenarios/03-saas-revenue/) | B2B software | Recurring revenue movements and how long it takes to earn back acquisition cost | Planned |
 | 04 | [Streaming engagement](scenarios/04-streaming-engagement/) | Streaming media | Spot falling engagement before subscribers cancel | Planned |
