@@ -1,7 +1,7 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** pipeline, dashboards and the AWS window done; CI against AWS next. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
+**Status:** pipeline, dashboards and the AWS window done; CI against AWS built, not yet enabled. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
 
 ## Business problem
 
@@ -35,7 +35,7 @@ Every layer lives in one lake, a folder locally or an S3 bucket on AWS:
                     Superset dashboards ──── SQL ────────────▶ Athena (workgroup with a scan limit)
 ```
 
-dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
+dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS data resources come from Terraform (only the account's MFA and budget were set up by hand); Airflow runs the same steps on a schedule.
 
 ## Progress
 
@@ -56,7 +56,7 @@ dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on eve
 | BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
 | Operations monitor (`ops.py`, [below](#data-operations-monitor)) | Every hop between layers recorded as a step; rolled up into one row per execution and table, with failures failing the run. In the lake and the Glue catalog | Done |
 | Cloud window ([case study](#on-aws-case-study)) | The lake, state, catalog and Athena on real AWS, built by Terraform; the dashboards run on Athena and match local to the cent. Redshift and Amazon Quick were evaluated and left out, with the reasons | Done |
-| CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Next |
+| CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Built, not yet enabled |
 
 ## Run it locally
 
@@ -293,7 +293,7 @@ Every step was run on the real account and compared with the local build of the 
 
 The middle column is the warehouse rebuilt from the S3 lake; the last is Superset's charts answered by Athena from the published gold files.
 
-- The dbt build on the S3 lake passed all 120 tests, with one known warning (139 Olist orders whose milestones are out of order).
+- The dbt build on the S3 lake built 26 models and 2 seeds and ran 93 tests: all passed, with one known warning (139 Olist orders whose milestones are out of order).
 - All 33 dashboard charts returned data through Athena (`make bi-check`).
 - A query by region in the Athena console ran in about 0.6 seconds and scanned about 120 KB, because Athena reads only the Parquet columns a query needs.
 

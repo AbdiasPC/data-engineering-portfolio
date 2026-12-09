@@ -11,9 +11,9 @@ A shared, deterministic data simulator that every scenario plugs into. It produc
 | Truth ledger (`ledger.py`) | Records what really happened and every fault, per day, written atomically | Done |
 | Fault injector (`faults.py`) | Drops, empty fields, duplicates and late arrivals; seeded and logged | Done |
 | Day runner (`scenario.py`) | Generates, breaks, records and delivers one simulated day of a scenario | Done |
-| Distributions | Seasonal arrivals, skewed order values, long-tail product popularity | Planned |
-| More faults | Schema changes, transport errors, file-level problems | Planned |
-| Sinks | Database writes, event files, partner files, mock APIs, telemetry streams | Planned (an in-memory sink exists for tests) |
+| Distributions | Seasonal arrivals, skewed order values, long-tail product popularity | Built inside scenario 01 (`retail.clickstream`); move here when a second scenario needs them |
+| More faults | Schema changes, transport errors, file-level problems | Planned (scenario 01's schema change is hand-written in `retail.clickstream`) |
+| Sinks | Database writes, event files, partner files, mock APIs, telemetry streams | Database and event-file sinks built inside scenario 01 (`retail.replay`, `retail.clickstream`); `MemorySink` here for tests; the rest planned |
 
 ## How a simulated day runs
 

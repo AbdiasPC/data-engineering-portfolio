@@ -113,8 +113,8 @@ setup: ## Create .venv (Python version in .python-version) and download kind, ku
 		echo "Other systems: https://docs.astral.sh/uv/getting-started/installation/"; \
 		exit 1; }
 	rm -rf $(VENV)
-	$(UV) venv $(VENV)
-	$(UV) pip install --python $(BIN)/python -e ".[dev]"
+	@# --locked: install exactly the versions in uv.lock, and fail if it's out of date
+	$(UV) sync --locked --extra dev
 	@$(MAKE) --no-print-directory tools
 
 lint: ## Check code style

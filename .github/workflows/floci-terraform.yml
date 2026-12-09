@@ -14,6 +14,7 @@ on:
       - simulator/**
       - Makefile
       - pyproject.toml
+      - uv.lock
       - .github/workflows/floci-terraform.yml
 
 permissions:
@@ -39,11 +40,13 @@ jobs:
         with:
           python-version-file: .python-version
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: uv.lock
 
-      - name: Install the pipeline
+      - name: Install the pipeline (versions from uv.lock)
         run: |
-          pip install -e .
+          pip install "uv==0.13.13"
+          uv export --frozen --no-emit-project --no-hashes -o "$RUNNER_TEMP/constraints.txt"
+          pip install -e . --constraint "$RUNNER_TEMP/constraints.txt"
           echo "BIN_DIR=$(dirname "$(which python)")" >> "$GITHUB_ENV"
 
       - name: Download pinned tools (terraform included)
