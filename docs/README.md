@@ -1,6 +1,6 @@
 # Docs
 
-Source for the portfolio website, published with GitHub Pages. Each scenario gets one case-study page with the same structure:
+Template for the portfolio website, to be published with GitHub Pages (not set up yet). Each scenario gets one case-study page with the same structure:
 
 1. The business problem, and who pays
 2. Architecture

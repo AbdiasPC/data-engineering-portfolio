@@ -2,13 +2,13 @@
 
 End-to-end data engineering projects that turn messy, realistic data into trusted business insights, across retail, payments, SaaS, streaming and manufacturing.
 
-Each project starts from a business problem, not a tool. A shared simulator generates realistic source data, including the problems real sources have (late data, duplicates, schema changes, failing APIs), and records what *really* happened. Every pipeline is then tested against that truth.
+Each project starts from a business problem, not a tool. A shared simulator generates realistic source data, including the problems real sources have (late, duplicated, dropped and incomplete records, and a schema change mid-stream), and records what *really* happened. Every pipeline is then tested against that truth.
 
 ## Projects
 
 | # | Project | Market | Business problem | Status |
 |---|---|---|---|---|
-| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Built locally and on AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)); CI against AWS next |
+| 01 | [Retail e-commerce](scenarios/01-retail-ecommerce/) | Retail / e-commerce | Trusted daily revenue, margin and delivery metrics while orders keep changing after purchase | Built locally and on AWS ([case study](scenarios/01-retail-ecommerce/README.md#on-aws-case-study)), with Terraform applied from CI |
 | 02 | [Payments settlement](scenarios/02-payments-settlement/) | Payments / financial services | Reconcile every sale to a payout; catch fee leakage and chargebacks | Planned |
 | 03 | [SaaS revenue](scenarios/03-saas-revenue/) | B2B software | Recurring revenue movements and how long it takes to earn back acquisition cost | Planned |
 | 04 | [Streaming engagement](scenarios/04-streaming-engagement/) | Streaming media | Spot falling engagement before subscribers cancel | Planned |
@@ -22,7 +22,7 @@ Each project adds one new skill on top of the shared foundation, so they're best
 simulator/   shared, deterministic data simulator with a truth ledger and fault injection
 platform/    shared infrastructure: local AWS emulator, orchestration, Terraform modules
 scenarios/   one self-contained project per business case
-docs/        source for the portfolio website
+docs/        case-study template for the portfolio website (not published yet)
 ```
 
 ## How the projects are built
@@ -30,7 +30,7 @@ docs/        source for the portfolio website
 - **Business first:** every project states who pays, what problem costs money today, and which metrics show it's solved.
 - **Reproducible data:** the same seed produces the same data everywhere, so results can be checked and compared.
 - **Tested against the truth:** pipelines are verified against what the simulator knows really happened, including every injected fault.
-- **Local first, cloud validated:** projects run free on a laptop and in CI; cloud runs are time-boxed and their costs reported.
+- **Local first, cloud validated:** projects run free on a laptop and in CI; cloud runs are time-boxed and built with cost guards.
 
 ## How this was built: AI-assisted, human-directed
 
@@ -39,7 +39,7 @@ I built this portfolio with [Claude](https://claude.com) as an AI pair programme
 **What I decided**
 
 - **The problem and the scope.** I started from a real job description in retail e-commerce, then widened it into five scenarios in different markets, so the portfolio covers different data engineering approaches (batch, files, APIs, streaming, IoT) and not just one ETL.
-- **The constraints.** Local first and free to run, with an AWS emulator for development, then a time-boxed window on a real AWS account. No access keys and no resources created by hand: Terraform creates everything, and people sign in with `aws login`.
+- **The constraints.** Local first and free to run, with an AWS emulator for development, then a time-boxed window on a real AWS account. No access keys, and no data resources created by hand: Terraform creates the storage, catalog and query engine, and people sign in with `aws login`. Only the account guards (MFA and a budget) were set up by hand.
 - **The simulation.** A 90-day daily replay on top of the real Olist dataset, so the pipelines and dashboards run every day as if the data were live. I chose to keep Olist's real dates instead of building a holiday calendar.
 - **The business definitions.** Report both GMV (demand) and net revenue (what the business keeps), each clearly defined, instead of picking one.
 - **The ownership boundaries.** The store database isn't partitioned, because operational databases belong to the application team, not to data engineering.

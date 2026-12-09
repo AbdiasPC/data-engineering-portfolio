@@ -6,7 +6,7 @@ Shared infrastructure that the scenarios run on. Each piece is defined as code, 
 |---|---|---|
 | Local AWS emulator (Floci) | Free local stand-in for S3, DynamoDB, Glue and more, for development and CI | Done |
 | [Orchestration (Airflow on a local kind cluster)](airflow/) | Runs the pipelines on a schedule, one simulated day per run | Done |
-| [Terraform](terraform/) | The retail storage (lake bucket, state table, catalog) as code, applied to Floci; the AWS environment follows in the cloud step | Done (local) |
+| [Terraform](terraform/) | The retail storage (lake bucket, state table, catalog) as code, applied to Floci and to real AWS (`envs/aws`, plus Athena) | Done |
 | Superset (`superset/`) | Local BI: the official image with the DuckDB driver, plus scripts to import and check the generated dashboards ([retail dashboards](../scenarios/01-retail-ecommerce/bi/)) | Done |
 | CI workflows | Lint, tests, DAG checks, Airflow on kind end to end, Terraform on Floci with the pipeline on emulated AWS, Superset dashboards checked in a browser | Done |
 
@@ -16,4 +16,4 @@ Shared infrastructure that the scenarios run on. Each piece is defined as code, 
 |---|---|---|
 | Local | Laptop: emulator, local Kubernetes, DuckDB | Daily development; free |
 | CI | GitHub Actions with the emulator | Every pull request; free |
-| Cloud | Real AWS, time-boxed | Engine-specific validation, dashboards, cost measurements |
+| Cloud | Real AWS, time-boxed | Engine-specific validation, dashboards on Athena, cost guards |
