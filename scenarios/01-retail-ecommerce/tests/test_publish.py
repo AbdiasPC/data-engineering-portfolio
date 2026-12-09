@@ -250,3 +250,35 @@ def test_raw_and_bronze_are_cataloged_with_one_partition_per_finished_run(wareho
     types = {c["Name"]: c["Type"] for c in bronze["StorageDescriptor"]["Columns"]}
     assert types["price"] == "decimal(38,2)" and types["_extracted_at"] == "timestamp"
     assert [k["Name"] for k in bronze["PartitionKeys"]] == ["ingest_date", "run_id"]
+
+
+def test_raw_columns_survive_an_empty_newest_run(aws):
+    """Same-day runs sort by random run id; an empty one (no columns) must not hide the table."""
+    from retail.catalog import landing_tables
+    from retail.extract import _frame, _to_jsonl_gz
+    from retail.lake import open_store
+
+    boto3.client("s3").create_bucket(Bucket="lake")
+    lake = open_store("s3://lake")
+    df = _frame(["seller_id", "city"], [("s1", "Recife")])
+    runs = {"aaa": (["part-0000.jsonl.gz"], ["seller_id", "city"]), "zzz": ([], None)}
+    for run, (files, columns) in runs.items():
+        prefix = f"raw/rds/sellers/ingest_date=2026-12-09/run_id={run}"
+        for name in files:
+            lake.put(f"{prefix}/{name}", _to_jsonl_gz(df))
+        lake.put(f"{prefix}/_manifest.json", json.dumps({
+            "run_id": run, "table": "sellers", "mode": "incremental", "row_count": len(files),
+            "files": files, "columns": columns, "schemas": {},
+        }).encode())  # fmt: skip
+    tables = {t.name: t for t in landing_tables(lake)}
+    assert [c for c, _ in tables["raw_sellers"].columns] == ["seller_id", "city"]
+
+    # only empty runs left in raw: the columns come from bronze instead
+    lake.delete("raw/rds/sellers/ingest_date=2026-12-09/run_id=aaa/part-0000.jsonl.gz")
+    lake.delete("raw/rds/sellers/ingest_date=2026-12-09/run_id=aaa/_manifest.json")
+    buffer = io.BytesIO()
+    df.with_columns(_run_id=pl.lit("old")).write_parquet(buffer)
+    lake.put("bronze/rds/sellers/ingest_date=2026-12-01/run_id=old/part-0000.parquet",
+             buffer.getvalue())  # fmt: skip
+    tables = {t.name: t for t in landing_tables(lake)}
+    assert [c for c, _ in tables["raw_sellers"].columns] == ["seller_id", "city"]

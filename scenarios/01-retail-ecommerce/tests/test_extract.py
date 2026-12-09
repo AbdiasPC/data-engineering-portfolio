@@ -247,6 +247,10 @@ def test_second_run_only_rereads_the_overlap(conn, lake, local_state):
     extract_all(conn, local_state, lake, config=config(overlap=0))
     second = extract_all(conn, local_state, lake, config=config(overlap=0))
     assert all(r.rows == 0 for r in second)
+    orders = next(r for r in second if r.table == "orders")
+    columns = json.loads(lake.get(f"{orders.prefix}/_manifest.json"))["columns"]
+    store = conn.execute("SELECT * FROM shop.orders LIMIT 0").description
+    assert columns == [d.name for d in store]  # the catalog needs them even when empty
     assert all(json.loads(lake.get(f"{r.prefix}/_manifest.json"))["mode"] == "incremental"
                for r in second)  # fmt: skip
 

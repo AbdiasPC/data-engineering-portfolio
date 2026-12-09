@@ -126,6 +126,13 @@ def _pages(conn: psycopg.Connection, cfg: TableConfig, wm_from: datetime, wm_to:
             return
 
 
+def _columns(conn: psycopg.Connection, cfg: TableConfig) -> list[str]:
+    query = sql.SQL("SELECT * FROM shop.{} LIMIT 0").format(sql.Identifier(cfg.name))
+    with conn.cursor() as cur:
+        cur.execute(query)
+        return [d.name for d in cur.description]
+
+
 def _frame(columns, rows) -> pl.DataFrame:
     return pl.DataFrame(rows, schema=columns, orient="row", infer_schema_length=None)
 
@@ -182,6 +189,8 @@ def extract_table(
                 schema = columns
                 # per file: a page whose column is all null has no type yet
                 types[name] = encode_schema(df)
+            if schema is None:  # nothing changed: still record the columns for the catalog
+                schema = _columns(conn, cfg)
 
         manifest = {
             "run_id": run_id,
