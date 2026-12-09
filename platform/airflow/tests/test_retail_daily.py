@@ -30,13 +30,14 @@ def test_the_pipeline_runs_in_order(dag):
         "wait_for_lag": {"replay_day"},
         "extract_store": {"wait_for_lag"},
         "compact_clickstream": {"wait_for_lag"},
-        "build_warehouse": {"extract_store", "compact_clickstream"},
-        "publish_gold": {"build_warehouse"},
+        "load_bronze": {"extract_store"},
+        "build_warehouse": {"load_bronze", "compact_clickstream"},
+        "publish_silver_gold": {"build_warehouse"},
     }
 
 
 def test_gold_is_published_only_from_the_tested_warehouse(dag):
-    publish = dag.get_task("publish_gold")
+    publish = dag.get_task("publish_silver_gold")
     assert publish.upstream_task_ids == {"build_warehouse"}  # after every dbt test
     assert "retail.publish" in publish.bash_command
     assert "--catalog-database" not in publish.bash_command  # folder lake: no Glue
@@ -111,3 +112,30 @@ def test_the_same_dag_runs_on_s3(monkeypatch):
     assert "--lake s3://retail-lake" in dag.get_task("compact_clickstream").bash_command
     env = dag.get_task("build_warehouse").env
     assert env["DBT_TARGET"] == "s3" and env["LAKE_PATH"] == "s3://retail-lake"
+
+
+def test_on_an_s3_lake_dbt_gets_keys_and_gold_is_cataloged(monkeypatch):
+    """DuckDB reads S3 only with keys: the dbt task loads the session's first."""
+    monkeypatch.setenv("RETAIL_LAKE_URL", "s3://retail-lake-123456789012-us-east-2")
+    monkeypatch.setenv("RETAIL_STATE_URL", "dynamodb://etl_control")
+    bag = DagBag(dag_folder=str(AIRFLOW_DIR / "dags"), include_examples=False)
+    dag = bag.dags["retail_daily"]
+    build = dag.get_task("build_warehouse")
+    assert 'eval "$(' in build.bash_command and "retail.awscreds" in build.bash_command
+    assert build.env["DBT_TARGET"] == "s3"
+    assert "--catalog-database retail_lake" in dag.get_task("publish_silver_gold").bash_command
+
+
+def test_a_local_lake_needs_no_keys(dag):
+    assert "retail.awscreds" not in dag.get_task("build_warehouse").bash_command
+
+
+def test_every_source_lands_in_the_lakes_raw_zone_first(dag):
+    replay = dag.get_task("replay_day").bash_command
+    assert "--clickstream-lake file:///opt/retail/data/lake" in replay
+    compact = dag.get_task("compact_clickstream").bash_command
+    assert "--raw file:///opt/retail/data/lake/raw/clickstream" in compact
+    assert (
+        "retail.load_bronze --lake file:///opt/retail/data/lake"
+        in dag.get_task("load_bronze").bash_command
+    )

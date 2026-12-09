@@ -1,6 +1,7 @@
-"""Publishing gold: Parquet in the lake, tables in the Glue catalog."""
+"""Publishing silver and gold: Parquet in the lake, tables in the Glue catalog."""
 
 import io
+import json
 from decimal import Decimal
 
 import boto3
@@ -30,10 +31,12 @@ def warehouse(tmp_path):
         """
     )
     con.execute("CREATE TABLE gold.dim_date AS SELECT DATE '2026-09-01' AS day")
-    # a view and another schema are not published
-    con.execute("CREATE VIEW gold.v_orders AS SELECT * FROM gold.fact_order_items")
     con.execute("CREATE SCHEMA silver")
-    con.execute("CREATE TABLE silver.orders AS SELECT 1 AS x")
+    con.execute("CREATE TABLE silver.silver_orders AS SELECT 'o1' AS order_id")
+    # views and other schemas (dbt seeds) are not published
+    con.execute("CREATE VIEW gold.v_orders AS SELECT * FROM gold.fact_order_items")
+    con.execute("CREATE SCHEMA reference")
+    con.execute("CREATE TABLE reference.state_region AS SELECT 'SP' AS state")
     con.close()
     return path
 
@@ -61,8 +64,10 @@ def test_types_map_to_ones_athena_reads():
 def test_publishes_every_gold_table_to_a_local_lake(tmp_path, warehouse):
     store = LocalStore(tmp_path / "lake")
     published = publish(warehouse, store)
-    assert published == {"dim_date": 1, "fact_order_items": 2}
+    assert published == {"silver_orders": 1, "dim_date": 1, "fact_order_items": 2}
     assert store.list("gold/") == [table_key("dim_date"), table_key("fact_order_items")]
+    assert store.list("silver/") == [table_key("silver_orders", "silver")]
+    assert not store.list("reference/")
 
     frame = pl.read_parquet(io.BytesIO(store.get(table_key("fact_order_items"))))
     assert frame["order_id"].to_list() == ["o1", "o2"]
@@ -103,6 +108,9 @@ def test_registers_tables_in_glue_with_matching_columns(warehouse, aws):
         "wait": "string",
     }
     assert store.exists(table_key("fact_order_items"))
+    silver = glue.get_table(DatabaseName="retail_lake", Name="silver_orders")["Table"]
+    assert silver["StorageDescriptor"]["Location"] == "s3://lake/silver/silver_orders/"
+    assert silver["Parameters"]["layer"] == "silver"
 
 
 def test_a_second_publish_updates_the_catalog(warehouse, aws):
@@ -193,3 +201,52 @@ def test_athena_query_failure_says_why():
         run_query(
             "SELECT 1", "retail", "retail_lake", athena=FakeAthena(state="FAILED"), poll_seconds=0
         )
+
+
+def test_raw_and_bronze_are_cataloged_with_one_partition_per_finished_run(warehouse, aws):
+    """Athena sees every layer; a crashed run (no manifest) never shows up."""
+    import gzip as _gzip
+
+    from retail.extract import _frame, _to_jsonl_gz, encode_schema
+    from retail.lake import open_store
+    from retail.load_bronze import load_all
+
+    boto3.client("s3").create_bucket(Bucket="lake")
+    glue = boto3.client("glue")
+    glue.create_database(DatabaseInput={"Name": "retail_lake"})
+    lake = open_store("s3://lake")
+
+    df = _frame(["order_id", "price"], [("o1", Decimal("1.50")), ("o2", Decimal("2.00"))])
+    for run in ("r1", "r2"):
+        prefix = f"raw/rds/orders/ingest_date=2026-12-08/run_id={run}"
+        lake.put(f"{prefix}/part-0000.jsonl.gz", _to_jsonl_gz(df))
+        lake.put(f"{prefix}/_manifest.json", json.dumps({
+            "run_id": run, "table": "orders", "mode": "full", "row_count": 2,
+            "wm_from": "1970-01-01T00:00:00+00:00", "wm_to": "2026-12-08T10:00:00+00:00",
+            "extracted_at": "2026-12-08T10:00:30+00:00", "files": ["part-0000.jsonl.gz"],
+            "columns": ["order_id", "price"], "schemas": {"part-0000.jsonl.gz": encode_schema(df)},
+        }).encode())  # fmt: skip
+    crashed = "raw/rds/orders/ingest_date=2026-12-08/run_id=crashed"
+    lake.put(f"{crashed}/part-0000.jsonl.gz", _gzip.compress(b'{"order_id":"x"}\n'))
+    load_all(lake)
+    lake.put("raw/clickstream/dt=2026-12-08/hour=10/events-2026-12-08-10.json.gz", b"")
+
+    publish(warehouse, lake, "retail_lake", glue=glue)
+    publish(warehouse, lake, "retail_lake", glue=glue)  # a rerun adds nothing twice
+
+    def partitions(name):
+        pages = glue.get_paginator("get_partitions").paginate(
+            DatabaseName="retail_lake", TableName=name
+        )
+        return sorted(tuple(p["Values"]) for page in pages for p in page["Partitions"])
+
+    assert partitions("raw_orders") == [("2026-12-08", "r1"), ("2026-12-08", "r2")]
+    assert partitions("bronze_orders") == [("2026-12-08", "r1"), ("2026-12-08", "r2")]
+    assert partitions("raw_clickstream") == [("2026-12-08", "10")]
+    raw = glue.get_table(DatabaseName="retail_lake", Name="raw_orders")["Table"]
+    assert raw["StorageDescriptor"]["SerdeInfo"]["SerializationLibrary"].endswith("JsonSerDe")
+    assert {c["Type"] for c in raw["StorageDescriptor"]["Columns"]} == {"string"}
+    bronze = glue.get_table(DatabaseName="retail_lake", Name="bronze_orders")["Table"]
+    types = {c["Name"]: c["Type"] for c in bronze["StorageDescriptor"]["Columns"]}
+    assert types["price"] == "decimal(38,2)" and types["_extracted_at"] == "timestamp"
+    assert [k["Name"] for k in bronze["PartitionKeys"]] == ["ingest_date", "run_id"]

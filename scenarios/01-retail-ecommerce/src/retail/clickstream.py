@@ -29,6 +29,7 @@ delivered as gzipped JSON Lines in the layout the data lake will use::
 """
 
 import gzip
+import io
 import json
 from collections import defaultdict
 from collections.abc import Mapping
@@ -237,12 +238,40 @@ class Clickstream:
         sessions.append({**session, "order_id": None, "started_at": started})
 
 
-class FileSink:
-    """Writes delivered events as gzipped JSON Lines, partitioned by arrival.
+def delivered_files(rows: Rows, arrives: date) -> dict[str, Rows]:
+    """Group a day's delivered events into files, by arrival hour.
 
     On-time events land in the hour they happened. Late events land in the
     first hour of the day they arrive, in a file named after the day they
-    happened. File names are deterministic and files are written in full, so
+    happened. Keys are ``dt=<day>/hour=<hh>/<name>.json.gz``.
+    """
+    files: dict[str, Rows] = defaultdict(list)
+    for row in rows:
+        happened = row["event_ts"]
+        if happened.date() == arrives:
+            hour = f"{happened.hour:02d}"
+            name = f"events-{arrives.isoformat()}-{hour}.json.gz"
+        else:
+            hour = "00"
+            name = f"late-from-{happened.date().isoformat()}.json.gz"
+        files[f"dt={arrives.isoformat()}/hour={hour}/{name}"].append(row)
+    return files
+
+
+def gz_lines(rows: Rows) -> bytes:
+    """Events sorted and written as gzipped JSON Lines, byte-for-byte reproducible."""
+    buffer = io.BytesIO()
+    with gzip.GzipFile(fileobj=buffer, mode="wb", mtime=0) as gz:
+        for row in sorted(rows, key=lambda e: (e["event_ts"], e["event_id"])):
+            line = json.dumps(row, default=_json_default, sort_keys=True) + "\n"
+            gz.write(line.encode("utf-8"))
+    return buffer.getvalue()
+
+
+class FileSink:
+    """Writes delivered events as gzipped JSON Lines in a local folder.
+
+    File names are deterministic and files are written in full, so
     regenerating a day rewrites the same files with the same bytes.
     """
 
@@ -252,28 +281,28 @@ class FileSink:
     def write(self, entity: str, rows: Rows, arrives: date) -> None:
         if entity != "events" or not rows:
             return  # sessions are truth only; the website emits events
-        files: dict[Path, Rows] = defaultdict(list)
-        for row in rows:
-            happened = row["event_ts"]
-            if happened.date() == arrives:
-                hour = f"{happened.hour:02d}"
-                name = f"events-{arrives.isoformat()}-{hour}.json.gz"
-            else:
-                hour = "00"
-                name = f"late-from-{happened.date().isoformat()}.json.gz"
-            files[self.root / f"dt={arrives.isoformat()}" / f"hour={hour}" / name].append(row)
-        for path, file_rows in files.items():
-            _write_gz(path, sorted(file_rows, key=lambda e: (e["event_ts"], e["event_id"])))
+        for key, file_rows in delivered_files(rows, arrives).items():
+            path = self.root / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(gz_lines(file_rows))
+            tmp.replace(path)
 
 
-def _write_gz(path: Path, rows: Rows) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
-        for row in rows:
-            line = json.dumps(row, default=_json_default, sort_keys=True) + "\n"
-            gz.write(line.encode("utf-8"))
-    tmp.replace(path)
+class StoreSink:
+    """Writes the same files into the lake's raw landing (a folder or S3).
+
+    ``store`` is opened at the landing root, e.g. ``s3://bucket/raw/clickstream``.
+    """
+
+    def __init__(self, store) -> None:
+        self.store = store
+
+    def write(self, entity: str, rows: Rows, arrives: date) -> None:
+        if entity != "events" or not rows:
+            return
+        for key, file_rows in delivered_files(rows, arrives).items():
+            self.store.put(key, gz_lines(file_rows))
 
 
 def _json_default(value: Any) -> str:

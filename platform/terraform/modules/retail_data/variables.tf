@@ -9,7 +9,7 @@ variable "environment" {
 }
 
 variable "lake_bucket_name" {
-  description = "S3 bucket for the data lake (bronze layer). Bucket names are global on AWS, so the aws environment should add a unique suffix."
+  description = "S3 bucket for the data lake (raw, bronze, silver and gold). Bucket names are global on AWS, so the aws environment should add a unique suffix."
   type        = string
 }
 
@@ -53,4 +53,10 @@ variable "tags" {
   description = "Extra tags for every resource."
   type        = map(string)
   default     = {}
+}
+
+variable "raw_retention_days" {
+  description = "Days to keep files in the raw landing (raw/). Bronze can be rebuilt from raw within this window."
+  type        = number
+  default     = 60
 }

@@ -16,21 +16,26 @@ Orders keep changing after purchase: they're approved, shipped, delivered, cance
 
 ## Architecture
 
-Store database → incremental extraction → data lake (bronze) → dbt (silver, gold star schema) → gold published to the lake → SQL engine → dashboards. Built and tested locally first, then run on AWS:
+Every layer lives in one lake, a folder locally or an S3 bucket on AWS:
+
+| Layer | Path | What it holds | Written by |
+|---|---|---|---|
+| **raw** | `raw/rds/<table>/…`, `raw/clickstream/dt=…/hour=…/` | Untouched landings: store extracts and web events as gzipped JSON Lines, each run with a manifest. Kept 60 days on AWS | `extract`, `replay` |
+| **bronze** | `bronze/rds/<table>/…`, `bronze/clickstream/dt=…/` | The same data typed as Parquet, with run metadata; append-only. Rebuildable from raw without touching the store | `load-bronze`, `compact` |
+| **silver** | `silver/<table>/<table>.parquet` | Latest version of each row, deduplicated events and sessions | dbt, then `publish` |
+| **gold** | `gold/<table>/<table>.parquet` | Star schema and BI tables | dbt, then `publish` |
 
 ```
-                    local (laptop / CI)                          AWS (us-east-2)
- Postgres store ──▶ extract / compact ──────────────────▶ S3 lake: bronze/        watermarks in DynamoDB
-                                                                │
-                    dbt on DuckDB: silver, gold  ◀──────────────┘  (reads bronze over S3)
-                           │
-                           └── publish ──────────────────▶ S3 lake: gold/ (Parquet)
-                                                                │  tables in the Glue catalog
-                                                                ▼
-                    Superset dashboards  ──── SQL ──────▶ Athena (workgroup with a scan limit)
+                    local (laptop / CI)                              AWS (us-east-2)
+ Postgres store ──▶ extract ─────────────────────────────────▶ S3 raw/rds/ (JSON Lines)     watermarks in DynamoDB
+ web events     ──▶ replay ──────────────────────────────────▶ S3 raw/clickstream/
+                    load-bronze, compact  ◀── raw ── ▶ bronze ▶ S3 bronze/ (Parquet)
+                    dbt on DuckDB: silver, gold  ◀──────────── reads bronze over S3
+                           └── publish ──────────────────────▶ S3 silver/, gold/ (Parquet) + Glue catalog
+                    Superset dashboards ──── SQL ────────────▶ Athena (workgroup with a scan limit)
 ```
 
-All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
+dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
 
 ## Progress
 
@@ -62,7 +67,7 @@ make data-download   # Olist dataset into data/olist (not committed)
 make db-up           # local Postgres 16 container
 make backfill        # reset store and ledger, load history; the last 90 days are kept for the replay
 make replay DAYS=30  # replay the next 30 simulated days, store and clickstream (run again to continue)
-make ingest          # extract store changes and compact the clickstream into data/lake/bronze
+make ingest          # land store changes in raw, load them into bronze, compact the web events
 make transform       # build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 make test-db         # all tests, including the Postgres ones
 ```
@@ -96,7 +101,7 @@ Orders placed near the end of the window keep their in-progress status: the even
 
 ### The clickstream
 
-Olist has no web events, so they're generated around the orders replayed each day, written to `data/raw/clickstream/dt=YYYY-MM-DD/hour=HH/` as gzipped JSON Lines (the layout the data lake will use).
+Olist has no web events, so they're generated around the orders replayed each day and land in the lake's raw zone, `raw/clickstream/dt=YYYY-MM-DD/hour=HH/`, as gzipped JSON Lines: the layout a real event collector delivers.
 
 - **Every order has a converting session:** landing page, a view and add-to-cart for each product bought, checkout, then a `purchase` event with the real `order_id` at the real purchase time.
 - **Browsing sessions** are sized so about 2.5% of sessions convert. Views favour products that really sell; about 10% add to cart, and a quarter of those start checkout and abandon it.
@@ -106,11 +111,11 @@ Olist has no web events, so they're generated around the orders replayed each da
 
 ### Incremental extraction
 
-`make extract` copies what changed in the store since the last run into the lake's bronze layer, one folder per table and run:
+`make extract` lands what changed in the store since the last run in the lake's raw zone, untouched, one folder per table and run; `make load-bronze` then types each landed run into bronze:
 
 ```
-data/lake/bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/part-0000.parquet
-data/lake/bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/_manifest.json
+raw/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/part-0000.jsonl.gz      + _manifest.json
+bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/part-0000.parquet    + _manifest.json
 ```
 
 For each table (configured in `config/tables.toml`):
@@ -118,10 +123,12 @@ For each table (configured in `config/tables.toml`):
 1. **Lock** the table and read its watermark (`data/state/<table>.json`, or DynamoDB).
 2. **Window:** rows with `updated_at` in *(watermark − 10 min, database now − 30 s]*, with **one "now" for every table of a run**, so all tables are cut at the same moment and a store transaction (an order with its items, payments and status history) is never split across tables. The 30 s lag leaves transactions still committing out of this run. The 10 min overlap rereads a little, so a slow transaction stamped before the last watermark is still caught; the tests reproduce that bug without the overlap and show the fix.
 3. **Read** in pages of 50,000 rows ordered by `updated_at` and primary key, in a read-only transaction with a 60 s timeout.
-4. **Write** Parquet (zstd) with `_run_id`, `_extracted_at`, `_wm_from`, `_wm_to` and `_op` (`D` for soft-deleted rows), then the manifest.
+4. **Land** the rows as gzipped JSON Lines, exactly as the database returned them, then the manifest. It records the window, row count, size and each file's column types.
 5. **Commit** the watermark only after the manifest exists. A crash before that leaves files without a manifest, which downstream ignores, and the next run rereads the same window.
 
-Bronze is append-only, so a row can appear more than once (overlap, reruns). The silver layer deduplicates.
+**Raw to bronze** (`make load-bronze`) reads every landed run that bronze doesn't have yet, restores the recorded types (decimals, time zones, nulls; the tests check that bronze equals the store's own rows), adds `_run_id`, `_extracted_at`, `_wm_from`, `_wm_to` and `_op` (`D` for soft-deleted rows), and writes Parquet (zstd) with its own manifest, last. It needs only the lake: delete bronze and it rebuilds from raw without touching the database (`--rebuild`).
+
+Raw and bronze are append-only, so a row can appear more than once (overlap, reruns). The silver layer deduplicates.
 
 Because of the lag, rows written in the last 30 seconds wait for the next run: running `make extract` straight after `make backfill` or `make replay` may report 0 rows for some tables. Nothing is lost; the next run picks them up.
 
@@ -228,10 +235,10 @@ The local build proved the pipeline and the numbers. This window answers a diffe
 
 | Piece | AWS service | Created by |
 |---|---|---|
-| Data lake, bronze and published gold | S3 (`retail-lake-<account>-us-east-2`): private, encrypted, versioned, old versions expire | Terraform |
+| Data lake: raw, bronze, silver, gold | S3 (`retail-lake-<account>-us-east-2`): private, encrypted, versioned, old versions expire, raw landings expire after 60 days | Terraform |
 | Extraction watermarks and run locks | DynamoDB `etl_control`: on-demand, point-in-time recovery, deletion protection | Terraform |
 | Catalog | Glue database `retail_lake` | Terraform |
-| Gold tables in the catalog | 14 Glue tables over `gold/<table>/` Parquet, columns read from the warehouse each run | The pipeline (`make publish`) |
+| Tables in the catalog | Every layer: `raw_*` and `bronze_*` per source (one partition per finished run), and 26 silver and gold tables, columns read from the data each run | The pipeline (`make publish`) |
 | SQL engine | Athena workgroup `retail`: 1 GB scan limit per query, results expire after 7 days | Terraform |
 | Terraform's own state | S3 bucket, versioned, with a lock file | Terraform (bootstrap, once) |
 | Dashboards | Superset (Docker, on the laptop), reading gold through Athena | `make bi-up ON_AWS=1` |

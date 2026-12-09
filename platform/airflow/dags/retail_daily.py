@@ -1,29 +1,31 @@
 """Retail e-commerce: one simulated day, end to end.
 
 Each run of this DAG moves the retail simulation forward one day and carries
-that day through the whole pipeline:
+that day through every layer of the lake (raw, bronze, silver, gold):
 
-    replay_day -> wait_for_lag -> extract_store      -> build_warehouse -> publish_gold
-                                -> compact_clickstream ->
+    replay_day -> wait_for_lag -> extract_store -> load_bronze -> build_warehouse
+                                -> compact_clickstream ------->   -> publish_silver_gold
 
 * ``replay_day`` writes the day's orders, status changes, reviews and price
-  changes into the store database, and the day's web events into raw files.
-  When the replay window is finished it exits with code 99 and the run is
-  marked skipped instead of failed.
+  changes into the store database, and lands the day's web events in the
+  lake's raw zone. When the replay window is finished it exits with code 99
+  and the run is marked skipped instead of failed.
 * ``wait_for_lag`` waits out the extraction's safety lag, so rows written at
   the very end of the replay are part of this run's extraction.
-* ``extract_store`` copies store changes since the last watermark into the
-  bronze layer; ``compact_clickstream`` turns raw event files into bronze
-  Parquet. They don't depend on each other, so they run in parallel.
+* ``extract_store`` lands store changes since the last watermark in raw, as
+  untouched JSON Lines; ``load_bronze`` types them into bronze Parquet.
+* ``compact_clickstream`` turns the raw web events into bronze Parquet, in
+  parallel with the store's branch.
 * ``build_warehouse`` builds and tests silver and gold with dbt.
-* ``publish_gold`` copies the gold tables to the lake as Parquet and, on S3,
-  updates their tables in the Glue catalog, so Athena and the dashboards on it
-  see the new day. It runs only after every dbt test has passed.
+* ``publish_silver_gold`` copies the silver and gold tables to the lake as
+  Parquet and, on S3, updates their tables in the Glue catalog, so Athena and
+  the dashboards on it see the new day. It runs only after every dbt test has
+  passed.
 
 Every step is safe to retry: a replay day is applied once, all or nothing;
-clickstream files are rewritten byte for byte; the extraction commits its
-watermark only after its manifest; dbt rebuilds tables from bronze;
-publishing overwrites each table's one file.
+web event files are rewritten byte for byte; the extraction commits its
+watermark only after its raw manifest; bronze loads each landed run once;
+dbt rebuilds tables from bronze; publishing overwrites each table's one file.
 
 The paths and connection come from environment variables, so the same DAG
 runs in the kind cluster and in local tests.
@@ -50,6 +52,10 @@ LAKE_URL = os.environ.get("RETAIL_LAKE_URL", f"file://{DATA}/lake")
 STATE_URL = os.environ.get("RETAIL_STATE_URL", f"file://{DATA}/state")
 ON_S3 = LAKE_URL.startswith("s3://")
 CATALOG = os.environ.get("RETAIL_CATALOG_DATABASE", "retail_lake")  # Glue, S3 lakes only
+# DuckDB (dbt) reads S3 with keys only: on an S3 lake the task loads the current
+# session's short-lived keys into its own environment first. boto3 steps read
+# the session (AWS_PROFILE) directly.
+LOAD_KEYS = f'eval "$({BIN}/python -m retail.awscreds)" && ' if ON_S3 else ""
 
 # The connection string is read by the shell at run time, never rendered into
 # the task's command, so the password doesn't show up in the Airflow UI.
@@ -71,7 +77,7 @@ with DAG(
         bash_command=(
             f"{BIN}/python -m retail.replay --days 1"
             f" --olist-dir {DATA}/olist --ledger-dir {DATA}/ledger --database-url {DB}"
-            f" --clickstream-dir {DATA}/raw/clickstream --clickstream-scale {SCALE}"
+            f" --clickstream-lake {LAKE_URL} --clickstream-scale {SCALE}"
             f" --finished-exit-code {FINISHED}"
         ),
         skip_on_exit_code=FINISHED,
@@ -90,17 +96,22 @@ with DAG(
         ),
     )
 
+    load_bronze = BashOperator(
+        task_id="load_bronze",
+        bash_command=f"{BIN}/python -m retail.load_bronze --lake {LAKE_URL}",
+    )
+
     compact_clickstream = BashOperator(
         task_id="compact_clickstream",
         bash_command=(
-            f"{BIN}/python -m retail.compact --raw file://{DATA}/raw/clickstream --lake {LAKE_URL}"
+            f"{BIN}/python -m retail.compact --raw {LAKE_URL}/raw/clickstream --lake {LAKE_URL}"
         ),
     )
 
     build_warehouse = BashOperator(
         task_id="build_warehouse",
         bash_command=(
-            f"mkdir -p {DATA}/warehouse && "
+            f"mkdir -p {DATA}/warehouse && {LOAD_KEYS}"
             f"{BIN}/dbt build --project-dir {DBT_DIR} --profiles-dir {DBT_DIR}"
         ),
         env={
@@ -115,18 +126,14 @@ with DAG(
         append_env=True,
     )
 
-    publish_gold = BashOperator(
-        task_id="publish_gold",
+    publish_silver_gold = BashOperator(
+        task_id="publish_silver_gold",
         bash_command=(
             f"{BIN}/python -m retail.publish --warehouse {DATA}/warehouse/retail.duckdb"
             f" --lake {LAKE_URL}" + (f" --catalog-database {CATALOG}" if ON_S3 else "")
         ),
     )
 
-    (
-        replay_day
-        >> wait_for_lag
-        >> [extract_store, compact_clickstream]
-        >> build_warehouse
-        >> publish_gold
-    )
+    replay_day >> wait_for_lag >> [extract_store, compact_clickstream]
+    extract_store >> load_bronze
+    [load_bronze, compact_clickstream] >> build_warehouse >> publish_silver_gold

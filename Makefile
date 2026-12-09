@@ -52,11 +52,11 @@ ATHENA_WORKGROUP ?= retail
 AWS_TF_ENV = $(if $(AWS_TF_PROFILE),AWS_PROFILE=$(AWS_TF_PROFILE)) TF_VAR_region=$(AWS_REGION)
 AWS_STATE_BUCKET ?=
 
-.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract compact ingest transform publish athena-check floci-up floci-down
+.PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract load-bronze compact ingest transform publish athena-check floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
-.PHONY: tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
+.PHONY: FORCE airflow-aws-login tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
 
 # Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
 CLUSTER ?= data-platform
@@ -141,25 +141,28 @@ backfill: ## Reset store and everything derived from it; load Olist history, kee
 clean: ## Remove the virtual environment and caches
 	rm -rf $(VENV) .pytest_cache .ruff_cache
 
-replay: ## Replay the next DAYS simulated days: store changes and clickstream (make replay DAYS=30)
-	$(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
+replay: ## Replay the next DAYS simulated days: store changes, and web events into the lake's raw zone
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.replay --olist-dir data/olist --ledger-dir data/ledger \
 		--database-url $(DATABASE_URL) --days $(DAYS) \
-		--clickstream-dir data/raw/clickstream --clickstream-scale $(CLICKSTREAM_SCALE)
+		--clickstream-lake $(LAKE_URL) --clickstream-scale $(CLICKSTREAM_SCALE)
 
-extract: ## Extract store changes since the last run into the bronze layer of the lake
+extract: ## Land store changes since the last run in the lake's raw zone (JSON Lines)
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.extract --database-url $(DATABASE_URL) \
 		--lake $(LAKE_URL) --state $(STATE_URL)
 
-compact: ## Compact raw clickstream files into bronze Parquet (only days that changed)
-	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.compact --raw file://data/raw/clickstream --lake $(LAKE_URL)
+load-bronze: ## Load landed store extracts from raw into bronze Parquet (runs bronze doesn't have yet)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.load_bronze --lake $(LAKE_URL)
 
-ingest: extract compact ## Extract the store and compact the clickstream into bronze
+compact: ## Compact raw web events into bronze Parquet (only days that changed)
+	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.compact --raw $(LAKE_URL)/raw/clickstream --lake $(LAKE_URL)
+
+ingest: extract load-bronze compact ## Raw landing, then bronze: store extracts and web events
 
 transform: ## Build and test silver and gold with dbt (data/warehouse/retail.duckdb)
 	mkdir -p $(dir $(WAREHOUSE_PATH))
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(DBT_ENV) $(BIN)/dbt build --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
 
-publish: ## Copy gold to the lake as Parquet; on S3 also register the tables in the Glue catalog
+publish: ## Copy silver and gold to the lake as Parquet; on S3 also register them in the Glue catalog
 	$(AWS_RUN_ENV) $(FLOCI_ENV) $(BIN)/python -m retail.publish --warehouse $(WAREHOUSE_PATH) \
 		--lake $(LAKE_URL) $(if $(ON_AWS)$(FLOCI),--catalog-database $(CATALOG_DATABASE))
 
@@ -281,7 +284,42 @@ airflow-image: tools ## Build the Airflow image with the pipeline code and load 
 	docker build -f platform/airflow/Dockerfile --build-arg AIRFLOW_VERSION=$(AIRFLOW_VERSION) -t $(AIRFLOW_IMAGE) .
 	$(KIND) load docker-image $(AIRFLOW_IMAGE) --name $(CLUSTER)
 
-airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with the current code
+# Airflow on the real AWS lake (make airflow-up ON_AWS=1): Airflow signs in with
+# its own `aws login` session, kept in data/aws/, which the cluster already
+# shares. Your ~/.aws stays on your Mac. The session lasts up to 12 hours; when
+# runs start failing with an expired token, run make airflow-aws-login again
+# (no redeploy needed).
+AIRFLOW_AWS_PROFILE ?= portfolio-airflow
+AIRFLOW_AWS_DIR := $(CURDIR)/data/aws
+AIRFLOW_AWS_VALUES := data/airflow/aws-values.yaml
+POD_DATA := /opt/retail/data
+
+airflow-aws-login: tools ## Sign Airflow in to AWS (browser); its session lives in data/aws, not ~/.aws
+	mkdir -p $(AIRFLOW_AWS_DIR)/login/cache
+	AWS_CONFIG_FILE=$(AIRFLOW_AWS_DIR)/config AWS_LOGIN_CACHE_DIRECTORY=$(AIRFLOW_AWS_DIR)/login/cache \
+		$(AWS) login --profile $(AIRFLOW_AWS_PROFILE) --region $(AWS_REGION)
+	@AWS_CONFIG_FILE=$(AIRFLOW_AWS_DIR)/config AWS_LOGIN_CACHE_DIRECTORY=$(AIRFLOW_AWS_DIR)/login/cache \
+		$(AWS) sts get-caller-identity --profile $(AIRFLOW_AWS_PROFILE) --query Arn --output text
+
+# The settings Airflow needs on AWS, added to values.yaml as extra environment
+$(AIRFLOW_AWS_VALUES): FORCE
+	@mkdir -p $(dir $@)
+	@printf '%s\n' \
+		'# Generated by make airflow-up ON_AWS=1' \
+		'extraEnv: |' \
+		'  - {name: RETAIL_LAKE_URL, value: "$(LAKE_URL)"}' \
+		'  - {name: RETAIL_STATE_URL, value: "$(STATE_URL)"}' \
+		'  - {name: RETAIL_CATALOG_DATABASE, value: "$(CATALOG_DATABASE)"}' \
+		'  - {name: AWS_PROFILE, value: "$(AIRFLOW_AWS_PROFILE)"}' \
+		'  - {name: AWS_CONFIG_FILE, value: "$(POD_DATA)/aws/config"}' \
+		'  - {name: AWS_SHARED_CREDENTIALS_FILE, value: "$(POD_DATA)/aws/credentials"}' \
+		'  - {name: AWS_LOGIN_CACHE_DIRECTORY, value: "$(POD_DATA)/aws/login/cache"}' \
+		'  - {name: AWS_DEFAULT_REGION, value: "$(AWS_REGION)"}' > $@
+
+FORCE:
+
+airflow-up: airflow-image $(if $(ON_AWS),$(AIRFLOW_AWS_VALUES)) ## Deploy (or redeploy) Airflow; ON_AWS=1 runs it on the AWS lake
+	@$(if $(ON_AWS),test -s $(AIRFLOW_AWS_DIR)/config || { echo "Airflow isn't signed in to AWS: run make airflow-aws-login first"; exit 1; })
 	@docker network connect kind retail-db 2>/dev/null || true  # the store, reachable as retail-db
 	@docker network connect kind floci 2>/dev/null || true  # Floci, if running, as floci
 	@# finished setup jobs can't be changed: remove them so this deploy runs them again
@@ -290,9 +328,10 @@ airflow-up: airflow-image ## Deploy (or redeploy) Airflow on the cluster with th
 	$(HELM) repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
 	$(HELM) upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
 		--namespace $(AIRFLOW_NS) --create-namespace -f platform/airflow/values.yaml \
+		$(if $(ON_AWS),-f $(AIRFLOW_AWS_VALUES)) \
 		--set-string images.airflow.tag=$(lastword $(subst :, ,$(AIRFLOW_IMAGE))) \
 		--wait --timeout 15m
-	@echo "Airflow is up. Run 'make airflow-ui' and open http://localhost:8080 (admin / admin)."
+	@echo "Airflow is up$(if $(ON_AWS), on the AWS lake ($(LAKE_URL))). Run 'make airflow-ui' and open http://localhost:8080 (admin / admin)."
 
 airflow-down: ## Remove Airflow from the cluster (the cluster and data/ are kept)
 	$(HELM) uninstall airflow --namespace $(AIRFLOW_NS)

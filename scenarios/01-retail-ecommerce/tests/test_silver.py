@@ -17,6 +17,7 @@ from retail.backfill import run
 from retail.compact import compact_all
 from retail.extract import extract_all, load_config
 from retail.lake import LocalStore
+from retail.load_bronze import load_all
 from retail.replay import replay_days
 from retail.state import LocalState
 
@@ -101,6 +102,7 @@ def built(tmp_path_factory):
         }
         conn.execute("DROP SCHEMA IF EXISTS shop CASCADE")
     compact_all(LocalStore(root / "raw"), lake)
+    load_all(lake)
     store["lake"] = root / "lake"
 
     warehouse = root / "warehouse" / "retail.duckdb"

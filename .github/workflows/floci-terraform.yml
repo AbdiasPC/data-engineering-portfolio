@@ -80,7 +80,7 @@ jobs:
       - name: Run the pipeline on emulated S3 and DynamoDB
         run: |
           make ingest FLOCI=1 BIN="$BIN_DIR"
-          make replay BIN="$BIN_DIR" DAYS=3 CLICKSTREAM_SCALE=1.0
+          make replay FLOCI=1 BIN="$BIN_DIR" DAYS=3 CLICKSTREAM_SCALE=1.0
           sleep 35  # the extraction's safety lag
           make ingest FLOCI=1 BIN="$BIN_DIR"
           make transform FLOCI=1 BIN="$BIN_DIR"
@@ -94,8 +94,11 @@ jobs:
                      aws_access_key_id="test", aws_secret_access_key="test")
           keys = [o["Key"] for page in boto3.client("s3", **aws).get_paginator("list_objects_v2")
                   .paginate(Bucket="retail-lake") for o in page.get("Contents", [])]
-          assert any(k.startswith("bronze/rds/orders/") for k in keys), keys[:5]
-          assert any(k.startswith("bronze/clickstream/") for k in keys), keys[:5]
+          # every layer is in the lake: raw landing, bronze, silver, gold
+          for prefix in ("raw/rds/orders/", "raw/clickstream/", "bronze/rds/orders/",
+                         "bronze/clickstream/", "silver/silver_orders/", "gold/fact_order_items/"):
+              assert any(k.startswith(prefix) for k in keys), (prefix, keys[:5])
+          assert any(k.endswith(".jsonl.gz") for k in keys if k.startswith("raw/rds/"))
           items = boto3.client("dynamodb", **aws).scan(TableName="etl_control")["Items"]
           assert {i["source_table"]["S"] for i in items} >= {"orders", "order_items"}
           con = duckdb.connect("data/warehouse/retail.duckdb", read_only=True)
@@ -106,7 +109,12 @@ jobs:
           assert "gold/fact_order_items/fact_order_items.parquet" in gold, gold
           tables = boto3.client("glue", **aws).get_tables(DatabaseName="retail_lake")["TableList"]
           names = {t["Name"] for t in tables}
-          assert {"fact_order_items", "bi_orders"} <= names, names
+          assert {"fact_order_items", "bi_orders", "silver_orders"} <= names, names
+          # raw and bronze too, one partition per finished run
+          assert {"raw_orders", "bronze_orders", "raw_clickstream", "bronze_clickstream"} <= names, names
+          glue = boto3.client("glue", **aws)
+          parts = glue.get_partitions(DatabaseName="retail_lake", TableName="bronze_orders")["Partitions"]
+          assert len(parts) >= 2, parts
           print(f"{len(gold)} gold files published, {len(names)} tables in the catalog")
           PY
 

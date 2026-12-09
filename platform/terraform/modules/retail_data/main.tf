@@ -19,7 +19,7 @@ locals {
 resource "aws_s3_bucket" "lake" {
   bucket        = var.lake_bucket_name
   force_destroy = var.allow_destroy
-  tags          = merge(local.tags, { layer = "bronze" })
+  tags          = merge(local.tags, { layers = "raw-bronze-silver-gold" })
 }
 
 # Nothing in the lake is public, ever.
@@ -68,6 +68,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "lake" {
 
     abort_incomplete_multipart_upload {
       days_after_initiation = 7
+    }
+  }
+
+  # raw/ is the untouched landing: bronze is loaded from it right away, so it
+  # only needs to live long enough to rebuild bronze after a mistake.
+  rule {
+    id     = "expire-raw-landing"
+    status = "Enabled"
+
+    filter {
+      prefix = "raw/"
+    }
+
+    expiration {
+      days = var.raw_retention_days
     }
   }
 }

@@ -40,7 +40,7 @@ Nothing to install besides Docker: Superset runs from the official image, plus t
 ### On AWS: the same dashboards through Athena
 
 ```bash
-make publish ON_AWS=1   # gold to the lake as Parquet, tables in the Glue catalog
+make publish ON_AWS=1   # silver and gold to the lake as Parquet, tables in the Glue catalog
 make bi-up ON_AWS=1     # same dashboards, reading gold through Athena
 make bi-check           # every chart, now answered by Athena
 ```
