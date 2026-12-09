@@ -9,10 +9,11 @@
 -- voucher_amount spreads the order's voucher payments over its items in
 -- proportion to item price + freight, so voucher spend can be cut by category
 -- and seller. Allocations sum back to the order's voucher amount (to rounding).
+-- Soft-deleted items, orders and payments are left out.
 with vouchers as (
     select order_id, sum(amount) as voucher_amount
     from {{ ref('silver_payments') }}
-    where payment_type = 'voucher'
+    where payment_type = 'voucher' and not is_deleted
     group by order_id
 ),
 items as (
@@ -37,6 +38,7 @@ items as (
     left join {{ ref('silver_sellers') }} as se on se.seller_id = i.seller_id
     left join {{ ref('silver_zip_codes') }} as cz on cz.zip_prefix = c.zip_prefix
     left join {{ ref('silver_zip_codes') }} as sz on sz.zip_prefix = se.zip_prefix
+    where not i.is_deleted and not o.is_deleted
 )
 select
     i.order_id,

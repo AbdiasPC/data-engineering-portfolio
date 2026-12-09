@@ -5,9 +5,9 @@
 
 ## Business problem
 
-Orders keep changing after purchase: they're approved, shipped, delivered, canceled or reviewed days later. Leadership can't trust daily revenue, margin and delivery numbers, and the commercial team rebuilds reports by hand. The goal is trusted revenue, margin, customer and delivery metrics every morning.
+Orders keep changing after purchase: they're approved, shipped, delivered, canceled or reviewed days later. Leadership can't trust daily revenue and delivery numbers, and the commercial team rebuilds reports by hand. The goal is trusted revenue, customer and delivery metrics every morning.
 
-**Who pays:** the shopper. **Key metrics:** revenue, average order value, margin by category, repeat-purchase rate, on-time delivery, conversion by channel.
+**Who pays:** the shopper. **Key metrics:** revenue (GMV and net revenue) by category, average order value, repeat-purchase rate, on-time delivery, conversion by channel.
 
 ## Data
 
@@ -191,7 +191,7 @@ The same `make transform` builds the gold schema: the tables a dashboard reads.
 | `dim_product` | One row per product **and price version** (SCD2) | `valid_from`, `valid_to`, `is_current`, category in English |
 | `dim_customer` | One row per person (`customer_unique_id`) | Latest address and map point, region, first order, repeat buyer flag |
 | `dim_seller`, `dim_channel`, `dim_date` | One row per seller, channel, day | Region; channel group and paid flag; calendar attributes |
-| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight, voucher spend |
+| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight, voucher spend (order counts don't add up across rows) |
 | `agg_funnel_daily` | Day × channel × device | Sessions at each funnel step |
 
 **Two revenue numbers, on purpose:**
@@ -200,6 +200,10 @@ The same `make transform` builds the gold schema: the tables a dashboard reads.
 - **Net revenue** = item price + freight, only for orders that weren't canceled or unavailable. It measures what the business actually keeps.
 
 The gap between them is cancellations plus freight, and a dashboard that shows only one hides that story.
+
+**No margin:** Olist has prices and freight but no product costs, so margin can't be computed without inventing a cost. Net revenue by category is the closest honest measure.
+
+**Soft deletes:** silver keeps soft-deleted rows, flagged `is_deleted`, so the lake still shows what the store did. The gold facts leave out deleted orders, items, payments and reviews; dimensions keep deleted rows, because past sales still point to them.
 
 **Voucher spend** is kept as its own measure, not subtracted from net revenue, because Olist doesn't say who funds its vouchers. `fact_order_fulfillment` has each order's voucher amount, its share of the payment, and the customer's previous order (late? review score?). `fact_order_items` spreads the voucher over the order's items by value, so spend can be cut by category and seller. If vouchers are a platform cost, net revenue after vouchers is `net_revenue - voucher_spend`.
 

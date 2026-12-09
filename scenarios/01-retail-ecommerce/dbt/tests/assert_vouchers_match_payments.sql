@@ -1,9 +1,10 @@
 -- Voucher spend reconciles with the voucher payments in silver, at order level
 -- and, for orders with items, after spreading it over the items.
 with payments as (
-    select round(sum(amount), 2) as total
-    from {{ ref('silver_payments') }}
-    where payment_type = 'voucher'
+    select round(sum(p.amount), 2) as total
+    from {{ ref('silver_payments') }} as p
+    join {{ ref('silver_orders') }} as o using (order_id)
+    where p.payment_type = 'voucher' and not p.is_deleted and not o.is_deleted
 ),
 orders as (
     select round(sum(voucher_amount), 2) as total from {{ ref('fact_order_fulfillment') }}

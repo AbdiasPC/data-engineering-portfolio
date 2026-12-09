@@ -127,10 +127,16 @@ models:
         description: Review score of the customer's previous order, for the compensation analysis.
       - name: days_vs_estimate
         description: Delivered minus promised date, in days. Negative means early.
+      - name: days_to_deliver
+        description: Purchase to delivery, in days. Empty until the order is delivered.
+      - name: days_to_ship
+        description: Purchase to handover to the carrier, in days. Empty until shipped.
+      - name: days_to_approve
+        description: Purchase to payment approval, in days. Empty until approved.
       - name: late_cause
         description: >
-          For late deliveries only. 'seller' when the seller handed the order to the
-          carrier after its shipping deadline, otherwise 'carrier'.
+          For late deliveries only (is_late true). 'seller' when the seller handed the
+          order to the carrier after its shipping deadline, otherwise 'carrier'.
         data_tests:
           - accepted_values:
               arguments:
@@ -158,7 +164,9 @@ models:
                 field: channel_key
 
   - name: agg_daily_sales
-    description: Daily sales by product category and customer and seller region. Additive measures only.
+    description: >
+      Daily sales by product category and customer and seller region. Sums add up
+      across rows; orders and voucher_orders are distinct counts per row and don't.
     data_tests:
       - unique_combination:
           arguments:

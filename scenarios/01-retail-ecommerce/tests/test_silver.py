@@ -70,7 +70,25 @@ def built(tmp_path_factory):
             replay_days(conn, olist, ledger, 1, clickstream_dir=root / "raw",
                         clickstream_scale=1.0)  # fmt: skip
             extract_all(conn, state, lake, config=config)
+        # The application soft-deletes one order with its items and payments:
+        # silver keeps the rows, flagged; the gold facts leave them out.
+        deleted_order = conn.execute(
+            "SELECT order_id FROM shop.orders o WHERE order_id NOT IN ('o1', 'o2') "
+            "AND EXISTS (SELECT 1 FROM shop.order_items i WHERE i.order_id = o.order_id) "
+            "AND EXISTS (SELECT 1 FROM shop.payments p WHERE p.order_id = o.order_id) "
+            "ORDER BY order_id LIMIT 1"
+        ).fetchone()[0]
+        for table in ("orders", "order_items", "payments"):
+            conn.execute(
+                f"UPDATE shop.{table} SET deleted_at = now() WHERE order_id = %s",
+                (deleted_order,),
+            )
+        extract_all(conn, state, lake, config=config)
         store = {
+            "deleted_order": deleted_order,
+            "live_orders": conn.execute(
+                "SELECT count(*) FROM shop.orders WHERE deleted_at IS NULL"
+            ).fetchone()[0],
             "orders": conn.execute("SELECT order_id, status FROM shop.orders").fetchall(),
             "counts": {
                 t: conn.execute(f"SELECT count(*) FROM shop.{t}").fetchone()[0]
@@ -91,13 +109,16 @@ def built(tmp_path_factory):
                 "SELECT sum(i.price), "
                 "sum(i.price + i.freight_value) FILTER "
                 "(WHERE o.status NOT IN ('canceled', 'unavailable')) "
-                "FROM shop.order_items i JOIN shop.orders o USING (order_id)"
+                "FROM shop.order_items i JOIN shop.orders o USING (order_id) "
+                "WHERE i.deleted_at IS NULL AND o.deleted_at IS NULL"
             ).fetchone(),
             "vouchers": conn.execute(
-                "SELECT sum(amount) FROM shop.payments WHERE payment_type = 'voucher'"
+                "SELECT sum(p.amount) FROM shop.payments p JOIN shop.orders o USING (order_id) "
+                "WHERE p.payment_type = 'voucher' AND p.deleted_at IS NULL AND o.deleted_at IS NULL"
             ).fetchone()[0],
             "people": conn.execute(
-                "SELECT count(DISTINCT customer_unique_id) FROM shop.customers"
+                "SELECT count(DISTINCT c.customer_unique_id) FROM shop.customers c "
+                "JOIN shop.orders o USING (customer_id) WHERE o.deleted_at IS NULL"
             ).fetchone()[0],
         }
         conn.execute("DROP SCHEMA IF EXISTS shop CASCADE")
@@ -282,9 +303,32 @@ def test_gold_customers_are_people_not_order_ids(built):
 def test_gold_has_one_fulfillment_row_and_one_session_row_each(built):
     con, store, _ = built
     orders = rows(con, "SELECT count(*) FROM gold.fact_order_fulfillment")[0][0]
-    assert orders == store["counts"]["orders"]
+    assert orders == store["live_orders"]
     sessions = rows(con, "SELECT count(*) FROM gold.fact_sessions")[0][0]
     assert sessions == rows(con, "SELECT count(*) FROM silver.silver_sessions")[0][0]
+
+
+@pytest.mark.postgres
+def test_soft_deleted_orders_stay_in_silver_but_leave_the_gold_facts(built):
+    con, store, _ = built
+    order = store["deleted_order"]
+    flagged = "SELECT bool_and(is_deleted) FROM silver.{} WHERE order_id = ?"
+    for model in ("silver_orders", "silver_order_items", "silver_payments"):
+        assert con.execute(flagged.format(model), [order]).fetchone()[0] is True
+    for fact in ("fact_order_items", "fact_order_fulfillment", "bi_orders"):
+        assert rows(con, f"SELECT count(*) FROM gold.{fact} WHERE order_id = '{order}'") == [(0,)]
+
+
+@pytest.mark.postgres
+def test_durations_are_empty_until_the_milestone(built):
+    """Not delivered yet means no delivery time, not 0 days."""
+    con, _, _ = built
+    open_orders = rows(
+        con,
+        "SELECT count(*), count(days_to_deliver) FROM gold.fact_order_fulfillment "
+        "WHERE delivered_at IS NULL",
+    )[0]
+    assert open_orders[0] > 0 and open_orders[1] == 0
 
 
 @pytest.mark.postgres
@@ -385,7 +429,7 @@ def test_every_measure_runs_and_the_headline_numbers_match_gold(built, bi_snapsh
         sessions = rows(con, "SELECT count(*) FROM gold.fact_sessions")[0][0]
     assert value["gmv"] == value["order_gmv"] == store["revenue"][0]
     assert value["net_revenue"] == store["revenue"][1]
-    assert value["orders"] == store["counts"]["orders"]
+    assert value["orders"] == store["live_orders"]
     assert value["order_voucher_spend"] == store["vouchers"]
     assert value["customers"] == store["people"]
     assert value["sessions"] == sessions
