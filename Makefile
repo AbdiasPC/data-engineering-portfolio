@@ -132,7 +132,7 @@ test-db: ## Run all tests, including Postgres tests (needs `make db-up`)
 	TEST_DATABASE_URL=$(DATABASE_URL) $(BIN)/pytest
 
 db-up: ## Start a local Postgres 16 container for the store database
-	docker run -d --name retail-db -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16
+	docker run -d --name retail-db -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:16
 
 db-down: ## Stop and remove the local Postgres container
 	docker rm -f retail-db
@@ -192,7 +192,7 @@ athena-check: ## On AWS: the reconciliation totals computed by Athena (compare w
 
 floci-up: ## Start Floci, the local AWS emulator, on port 4566 (data kept in data/floci)
 	mkdir -p data/floci
-	@docker start floci >/dev/null 2>&1 || docker run -d --name floci -p 4566:4566 \
+	@docker start floci >/dev/null 2>&1 || docker run -d --name floci -p 127.0.0.1:4566:4566 \
 		-e FLOCI_STORAGE_MODE=persistent -v $(CURDIR)/data/floci:/app/data $(FLOCI_IMAGE)
 	@for i in $$(seq 1 30); do curl -sf $(FLOCI_ENDPOINT)/_floci/health >/dev/null && exit 0; sleep 1; done; \
 	echo "Floci didn't become ready: docker logs floci"; exit 1
@@ -359,8 +359,13 @@ airflow-down: ## Remove Airflow from the cluster (the cluster and data/ are kept
 airflow-ui: ## Open the Airflow UI on http://localhost:8080 (keeps running; Ctrl+C to stop)
 	$(KUBECTL) port-forward svc/airflow-api-server 8080:8080 --namespace $(AIRFLOW_NS)
 
-airflow-wait: ## Wait until retail_daily finishes a run (fails if a run fails)
-	KUBECTL=$(KUBECTL) AIRFLOW_NS=$(AIRFLOW_NS) platform/airflow/scripts/wait-for-run.sh
+# The run ID of the last `make airflow-trigger`, for `make airflow-wait`
+AIRFLOW_LAST_RUN := data/airflow/last-run-id
+
+airflow-wait: ## Wait for the run the last airflow-trigger started (fails if it fails)
+	@test -s $(AIRFLOW_LAST_RUN) || { echo "No triggered run to wait for: make airflow-trigger"; exit 1; }
+	RUN_ID=$$(cat $(AIRFLOW_LAST_RUN)) KUBECTL=$(KUBECTL) AIRFLOW_NS=$(AIRFLOW_NS) \
+		platform/airflow/scripts/wait-for-run.sh
 
 airflow-trigger: ## Run the retail pipeline for the next simulated day now
 	@pod=$$($(KUBECTL) get pod --namespace $(AIRFLOW_NS) -l component=scheduler -o name | head -1); \
@@ -369,7 +374,10 @@ airflow-trigger: ## Run the retail pipeline for the next simulated day now
 			airflow dags unpause retail_daily >/dev/null 2>&1 && break; \
 		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
 	done; \
-	$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- airflow dags trigger retail_daily
+	run_id=manual__$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+	$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- \
+		airflow dags trigger retail_daily --run-id $$run_id && \
+	mkdir -p $(dir $(AIRFLOW_LAST_RUN)) && echo $$run_id > $(AIRFLOW_LAST_RUN)
 
 # --- BI prototype: Superset on the gold layer ---------------------------------------
 SUPERSET_VERSION ?= 6.1.0
@@ -403,7 +411,7 @@ bi-up: bi-image bi-bundle ## Start Superset on http://localhost:8088 (admin / ad
 	mkdir -p data/superset && chmod a+rwx data/superset
 	@test -s data/superset/secret_key || $(BIN)/python -c "import secrets; print(secrets.token_urlsafe(42))" > data/superset/secret_key
 	@docker rm -f superset >/dev/null 2>&1 || true
-	docker run -d --name superset -p 8088:8088 \
+	docker run -d --name superset -p 127.0.0.1:8088:8088 \
 		-e SUPERSET_SECRET_KEY="$$(cat data/superset/secret_key)" \
 		-v $(CURDIR)/data/superset:/app/superset_home -v $(CURDIR)/$(BI_DATA):/app/bi:ro \
 		$(BI_AWS_ARGS) retail-superset:$(SUPERSET_VERSION)

@@ -284,6 +284,43 @@ def test_a_transaction_is_never_split_across_tables(conn, lake, local_state, oli
 
 
 @pytest.mark.postgres
+def test_a_commit_between_two_table_reads_waits_for_the_next_run(
+    database_url, conn, lake, local_state
+):
+    """All tables of a run are read from one snapshot. A store transaction that
+    started before the cutoff and commits after the run read orders, but before
+    it read order_items, is in neither table this run: its items never arrive
+    without their order. The next run's overlap picks up both."""
+    tables = ["orders", "order_items"]
+    extract_all(conn, local_state, lake, tables=tables, config=config(overlap=0))
+
+    with psycopg.connect(database_url) as store:  # a store transaction, still open
+        store.execute(
+            "INSERT INTO shop.orders (order_id, customer_id, status, purchased_at)"
+            " SELECT 'late', customer_id, 'created', purchased_at"
+            " FROM shop.orders WHERE order_id = 'o1'"
+        )
+        store.execute(
+            "INSERT INTO shop.order_items (order_id, order_item_id, product_id, seller_id,"
+            " price, freight_value) SELECT 'late', order_item_id, product_id, seller_id,"
+            " price, freight_value FROM shop.order_items WHERE order_id = 'o1'"
+        )
+
+        def commit_after_orders(result):
+            if result.table == "orders":
+                store.commit()
+
+        first = extract_all(conn, local_state, lake, tables=tables,
+                            config=config(overlap=0), on_result=commit_after_orders)  # fmt: skip
+
+    assert [r.rows for r in first] == [0, 0]
+    assert "late" not in bronze_keys(lake, "order_items")
+    extract_all(conn, local_state, lake, tables=tables, config=config(overlap=600))
+    assert "late" in bronze_keys(lake, "orders")
+    assert "late" in bronze_keys(lake, "order_items")
+
+
+@pytest.mark.postgres
 def test_soft_deletes_are_flagged(conn, lake, local_state):
     extract_all(conn, local_state, lake, config=config(overlap=0))
     conn.execute("UPDATE shop.reviews SET deleted_at = now() WHERE review_id = 'r1'")
