@@ -82,13 +82,18 @@ jobs:
           orders = con.execute("SELECT count(*) FROM gold.fact_order_fulfillment").fetchone()[0]
           print(f"gold.fact_order_fulfillment: {orders} orders")
           assert orders > 0
-          # the monitor task rolled the run's steps up into the executions table
+          # the monitor task rolled the run's steps up into the executions table.
+          # Unpausing the DAG also lets the scheduler start its own run for the
+          # latest hour, so check the run make airflow-trigger started, by its ID.
           import polars as pl
+          run_id = open("data/airflow/last-run-id").read().strip()
           ex = pl.read_parquet("data/lake/ops/executions/*/*.parquet")
-          print(ex.select("execution_id", "layer", "table_name", "status", "rows_out"))
-          assert set(ex["orchestrator"]) == {"airflow"} and ex["execution_id"].n_unique() == 1
+          assert set(ex["orchestrator"]) == {"airflow"}
           assert not (ex["status"] == "failed").any()
-          tasks = set(", ".join(ex["tasks"]).split(", "))
+          run = ex.filter(pl.col("execution_id") == run_id)
+          print(run.select("execution_id", "layer", "table_name", "status", "rows_out"))
+          assert run.height > 0, f"no executions recorded for {run_id}"
+          tasks = set(", ".join(run["tasks"]).split(", "))
           assert tasks >= {"extract", "load_bronze", "compact", "dbt", "publish"}, tasks
           PY
 
