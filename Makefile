@@ -66,6 +66,7 @@ AWS_STATE_BUCKET ?=
 .PHONY: setup lint format test test-db clean db-up db-down data-download backfill replay extract load-bronze compact ingest transform publish monitor athena-check floci-up floci-down
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
+.PHONY: vm-shell vm-airflow-ui vm-superset project-status project-pause project-resume
 .PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
 .PHONY: FORCE airflow-aws-login tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
 
@@ -79,6 +80,8 @@ HELM_VERSION ?= v4.3.2
 TERRAFORM_VERSION ?= v1.17.3
 # 2.32.0 or later is needed for `aws login`
 AWSCLI_VERSION ?= 2.43.4
+# The AWS CLI's plugin for Systems Manager sessions (make vm-shell and friends)
+SSM_PLUGIN_VERSION ?= 1.2.896.0
 TOOLS_BIN := $(CURDIR)/.tools/bin
 # Called by full path: macOS ships make 3.81, which runs simple commands with
 # its original PATH and would miss tools added to it here.
@@ -278,16 +281,75 @@ aws-destroy: aws-init ## Delete the retail storage on AWS, with its data (asks f
 	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) apply -input=false -var allow_destroy=true
 	$(AWS_TF_ENV) $(TERRAFORM) -chdir=$(TF_AWS) destroy -input=false -var allow_destroy=true
 
+# --- The runtime on AWS: the VM and the store database ---------------------------
+# Created by make aws-apply (module retail_runtime). Nothing on it has an open
+# port: these targets go through Systems Manager with your CLI login, so they
+# need make aws-login, and make tools for the Session Manager plugin.
+RUNTIME_NAME ?= retail-runtime
+STORE_DB := $(RUNTIME_NAME)-store
+AWS_ME = $(AWS) --profile $(AWS_LOGIN_PROFILE) --region $(AWS_REGION)
+VM_ID = $(AWS_ME) ec2 describe-instances --output text --query 'Reservations[0].Instances[0].InstanceId' \
+	--filters Name=tag:Name,Values=$(RUNTIME_NAME) Name=instance-state-name,Values=pending,running,stopping,stopped
+# Sets id to the VM's instance ID, or stops the recipe if there's no VM
+FIND_VM = id=$$($(VM_ID)) && [ -n "$$id" ] && [ "$$id" != None ] || { \
+	echo "No $(RUNTIME_NAME) VM (signed in? make aws-login; created? make aws-apply)"; exit 1; }
+VM_STATE = $(AWS_ME) ec2 describe-instances --output text --query 'Reservations[0].Instances[0].State.Name' --instance-ids
+DB_STATE = $(AWS_ME) rds describe-db-instances --db-instance-identifier $(STORE_DB) --output text \
+	--query 'DBInstances[0].DBInstanceStatus'
+# The CLI looks for session-manager-plugin on PATH
+SSM_SESSION = PATH=$(TOOLS_BIN):$$PATH $(AWS_ME) ssm start-session --target
+
+vm-shell: ## Open a shell on the runtime VM (Systems Manager, no SSH)
+	@$(FIND_VM); $(SSM_SESSION) $$id
+
+vm-airflow-ui: ## Airflow on the VM at http://localhost:8080 (keeps running; Ctrl+C to stop)
+	@$(FIND_VM); $(SSM_SESSION) $$id --document-name AWS-StartPortForwardingSession \
+		--parameters portNumber=8080,localPortNumber=8080
+
+vm-superset: ## Superset on the VM at http://localhost:8088 (keeps running; Ctrl+C to stop)
+	@$(FIND_VM); $(SSM_SESSION) $$id --document-name AWS-StartPortForwardingSession \
+		--parameters portNumber=8088,localPortNumber=8088
+
+project-status: ## Show whether the VM and the store database are running
+	@$(FIND_VM); echo "VM $$id: $$($(VM_STATE) $$id)"
+	@echo "Store database $(STORE_DB): $$($(DB_STATE))"
+
+# Pausing stops the VM and the database: compute stops being charged; the disks
+# and the database storage still are (about $$5 a month). AWS starts a stopped
+# database again after 7 days, so run project-pause again by then.
+project-pause: ## Stop the VM and the store database (pipeline and dashboards pause; data is kept)
+	@$(FIND_VM); echo "Stopping the VM $$id..."; \
+	$(AWS_ME) ec2 stop-instances --instance-ids $$id >/dev/null && \
+	$(AWS_ME) ec2 wait instance-stopped --instance-ids $$id
+	@state=$$($(DB_STATE)); case $$state in \
+		available) echo "Stopping the store database..."; \
+			$(AWS_ME) rds stop-db-instance --db-instance-identifier $(STORE_DB) >/dev/null ;; \
+		stopped|stopping) echo "The store database is already $$state." ;; \
+		*) echo "The store database is $$state and can't be stopped now: run make project-pause again in a few minutes."; exit 1 ;; \
+	esac
+	@echo "Paused. AWS restarts a stopped database after 7 days: run make project-pause again by then."
+
+project-resume: ## Start the store database, then the VM (Airflow and Superset start with it)
+	@state=$$($(DB_STATE)); case $$state in \
+		stopped) echo "Starting the store database (a few minutes)..."; \
+			$(AWS_ME) rds start-db-instance --db-instance-identifier $(STORE_DB) >/dev/null ;; \
+		*) echo "The store database is $$state." ;; \
+	esac
+	@$(AWS_ME) rds wait db-instance-available --db-instance-identifier $(STORE_DB)
+	@$(FIND_VM); echo "Starting the VM $$id..."; \
+	$(AWS_ME) ec2 start-instances --instance-ids $$id >/dev/null && \
+	$(AWS_ME) ec2 wait instance-running --instance-ids $$id && echo "Running."
+
 test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned with its constraints)
 	$(UV) venv -q --allow-existing --python 3.12 $(AIRFLOW_VENV)
 	$(UV) pip install -q --python $(AIRFLOW_VENV)/bin/python "apache-airflow==$(AIRFLOW_VERSION)" pytest pyyaml \
 		--constraint https://raw.githubusercontent.com/apache/airflow/constraints-$(AIRFLOW_VERSION)/constraints-3.12.txt
 	$(AIRFLOW_VENV)/bin/pytest -q platform/airflow/tests
 
-tools: ## Download kind, kubectl, helm, terraform and the AWS CLI (pinned, verified) into .tools/bin
+tools: ## Download kind, kubectl, helm, terraform, the AWS CLI and its Session Manager plugin (pinned, verified) into .tools/bin
 	@KIND_VERSION=$(KIND_VERSION) KUBECTL_VERSION=$(KUBECTL_VERSION) HELM_VERSION=$(HELM_VERSION) \
 		TERRAFORM_VERSION=$(TERRAFORM_VERSION) AWSCLI_VERSION=$(AWSCLI_VERSION) \
-		TOOLS_BIN=$(TOOLS_BIN) platform/scripts/install-tools.sh
+		SSM_PLUGIN_VERSION=$(SSM_PLUGIN_VERSION) TOOLS_BIN=$(TOOLS_BIN) platform/scripts/install-tools.sh
 
 platform-check: tools ## Check that Docker is installed and running (kind, kubectl and helm come from make tools)
 	@command -v docker >/dev/null || { echo "Docker isn't installed: get Docker Desktop from https://www.docker.com/products/docker-desktop/"; exit 1; }

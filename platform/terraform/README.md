@@ -6,9 +6,11 @@ Terraform owns every piece of infrastructure the pipeline uses. The pipeline onl
 platform/terraform/
 ├── modules/retail_data/   # what the scenario needs, written once
 ├── modules/retail_analytics/  # Athena workgroup and results bucket (AWS only)
+├── modules/data_ops/      # monitoring catalog shared by every project
+├── modules/retail_runtime/  # the VM and the store database on RDS (AWS only)
 └── envs/
     ├── local/             # that module on Floci, the AWS emulator on your machine
-    ├── aws-bootstrap/     # once: the S3 bucket that holds envs/aws's state
+    ├── aws-bootstrap/     # once: state bucket, CI roles, the VM's role
     └── aws/               # that module on the real AWS account, state in S3
 ```
 
@@ -51,7 +53,7 @@ Terraform itself comes from `make tools` (pinned version, checksum verified), li
 The account is a "Sign up for AWS (new)" project in `us-east-2`. Its access is set up with no access keys at all:
 
 1. **`make aws-login`** runs `aws login`, which opens the browser. You sign in with the normal console login (AWS Builder ID and MFA) and pick the project. The AWS CLI then holds short-lived credentials and refreshes them for up to 12 hours. The target also writes a second profile, `portfolio-tf`, through which Terraform borrows those credentials (`credential_process`). It ends by showing the account and identity in use.
-2. **`make aws-bootstrap`** (once) creates the bucket for Terraform's state, `dep-tfstate-<account>-us-east-2`: versioned, encrypted, private, and protected from `destroy`.
+2. **`make aws-bootstrap`** (once, and again when the roles change) creates the bucket for Terraform's state, `dep-tfstate-<account>-us-east-2` (versioned, encrypted, private, and protected from `destroy`), the CI roles and the VM's role.
 3. **`make aws-plan`**, then **`make aws-apply`**, create the same bucket, table and catalog as on Floci. The lake bucket is `retail-lake-<account>-us-east-2`, because bucket names are global. The plan is saved to a file, and apply carries out exactly that file after showing it again and asking for `yes`. If anything changed in AWS or the state since the plan, Terraform refuses it and you plan again.
 
 | Command | What it does |
@@ -104,6 +106,32 @@ make athena-check ON_AWS=1  # the reconciliation totals, computed by Athena
 The `retail` workgroup controls cost: every query's results go to `retail-athena-results-<account>-us-east-2` and expire after 7 days, and Athena cancels any query that would scan more than 1 GB, about half a US cent. Users can't override these settings. Gold is a few MB, so a full scan of every table is far below the limit.
 
 `make athena-check` should print the same GMV, net revenue, order count, on-time share and session count as the warehouse. In the console, open Athena, choose the `retail` workgroup and the `retail_lake` database, and query any gold table.
+
+### The runtime: a VM and the store database
+
+The pipeline's runtime lives on the account too, from the `retail_runtime` module, so nothing has to run on a laptop:
+
+| Resource | Name | Settings |
+|---|---|---|
+| EC2 instance | `retail-runtime` | `t4g.medium` (2 vCPU, 4 GiB, Graviton), Amazon Linux 2023, 30 GB encrypted gp3 disk. Standard CPU credits, so a runaway task slows down instead of adding charges. IMDSv2 only. First boot installs Docker, Compose, Buildx (checksums pinned), git and make. |
+| Security group | `retail-runtime-vm` | **No inbound rule.** Outbound only, for packages, images and AWS APIs. |
+| RDS PostgreSQL 16 | `retail-runtime-store` | `db.t4g.micro`, 20 GB encrypted gp3, not public, in the VM's zone. The password is created by RDS and kept in Secrets Manager; it's never in Terraform's state. Deletion protection, a final snapshot, 1 day of backups. |
+| Security group | `retail-runtime-db` | PostgreSQL (5432) from the VM's security group only. |
+
+The VM's IAM role, `retail-runtime`, is in `envs/aws-bootstrap` (`runtime_role.tf`), like the CI roles, so CI can attach it but never change it. It allows exactly what the pipeline and Superset do: read and write the lake and the Athena results, the `etl_control` watermarks, the tables in `retail_lake` and `data_ops`, queries in the `retail` workgroup, and reading the store's password. It also has Systems Manager's core policy, which is how people reach the VM. Containers get the role's credentials from the instance metadata service, rotated by AWS: no login, no keys, and no 12-hour expiry.
+
+There's no SSH and no open port. Every session goes through **Systems Manager** with your CLI login (`make aws-login`); `make tools` installs the Session Manager plugin (pinned; on macOS the binary must be signed by Amazon's Apple team).
+
+| Command | What it does |
+|---|---|
+| `make vm-shell` | A shell on the VM. |
+| `make vm-airflow-ui` | Forwards the VM's Airflow to http://localhost:8080 until Ctrl+C. |
+| `make vm-superset` | Forwards the VM's Superset to http://localhost:8088 until Ctrl+C. |
+| `make project-status` | Whether the VM and the database are running. |
+| `make project-pause` | Stops the VM, then the database. Compute stops being charged; the disks and database storage still are, about $5 a month. AWS starts a stopped database again after 7 days, so run it again by then. |
+| `make project-resume` | Starts the database, waits for it, then starts the VM. |
+
+Running all month costs about $46: the VM about $25, the database about $14 with storage, the VM's disk $2.40 and its public IPv4 address $3.65. A NAT gateway instead of the public address would cost more than all of that; the security group already lets nothing in. The account's monthly budget is $50, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
 

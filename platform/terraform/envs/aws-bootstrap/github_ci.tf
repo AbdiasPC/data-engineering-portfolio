@@ -11,7 +11,8 @@
 #   dep-github-apply  only jobs in the GitHub environment "aws", which needs a
 #                     reviewer's approval: carries out the reviewed plan
 #
-# Both are limited to the resources envs/aws manages.
+# Both are limited to the resources envs/aws manages. EC2 can't be limited by
+# name, so changes there need the project tag (see ec2_change_actions).
 
 variable "github_repository" {
   description = "owner/name of the repository whose workflows may use these roles."
@@ -53,6 +54,37 @@ locals {
   glue_database  = "arn:aws:glue:${var.region}:${local.account}:database/retail_lake"
   ops_database   = "arn:aws:glue:${var.region}:${local.account}:database/data_ops"
   workgroup      = "arn:aws:athena:${var.region}:${local.account}:workgroup/retail"
+
+  # The runtime (module retail_runtime): its database, subnet group and final
+  # snapshot share the retail-runtime-store name; RDS uses the default
+  # parameter and option groups.
+  rds_resources = [
+    "arn:aws:rds:${var.region}:${local.account}:db:retail-runtime-store",
+    "arn:aws:rds:${var.region}:${local.account}:subgrp:retail-runtime-store",
+    "arn:aws:rds:${var.region}:${local.account}:snapshot:retail-runtime-store-*",
+    "arn:aws:rds:${var.region}:${local.account}:pg:default.*",
+    "arn:aws:rds:${var.region}:${local.account}:og:default:*",
+  ]
+  ami_parameter = "arn:aws:ssm:${var.region}::parameter/aws/service/ami-amazon-linux-latest/*"
+  this_region   = { test = "StringEquals", variable = "aws:RequestedRegion", values = [var.region] }
+  ours          = { test = "StringEquals", variable = "aws:ResourceTag/project", values = ["data-engineering-portfolio"] }
+
+  # Changing or removing EC2 resources needs the project tag, so CI can't touch
+  # anything this code didn't create. Creating them is limited to the Region.
+  ec2_create_actions = [
+    "ec2:RunInstances", "ec2:CreateSecurityGroup", "ec2:CreateTags",
+    "ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress",
+  ]
+  ec2_change_actions = [
+    "ec2:TerminateInstances", "ec2:StopInstances", "ec2:StartInstances",
+    "ec2:ModifyInstanceAttribute", "ec2:ModifyInstanceMetadataOptions",
+    "ec2:ModifyInstanceCreditSpecification", "ec2:ModifyInstanceMaintenanceOptions",
+    "ec2:ModifyVolume", "ec2:DeleteTags", "ec2:DeleteSecurityGroup",
+    "ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress",
+    "ec2:ModifySecurityGroupRules", "ec2:UpdateSecurityGroupRuleDescriptionsIngress",
+    "ec2:UpdateSecurityGroupRuleDescriptionsEgress",
+    "ec2:AssociateIamInstanceProfile", "ec2:ReplaceIamInstanceProfileAssociation",
+  ]
 
   # Pull requests from this repository (GitHub gives fork PRs no token) and
   # pushes to main may plan; only jobs in the protected environment may apply.
@@ -150,6 +182,17 @@ data "aws_iam_policy_document" "read" {
     actions   = ["athena:GetWorkGroup", "athena:ListTagsForResource"]
     resources = [local.workgroup]
   }
+  statement {
+    # EC2 Describe calls can't be limited to resources
+    sid       = "ReadRuntime"
+    actions   = ["ec2:Describe*", "rds:DescribeDBInstances", "rds:DescribeDBSubnetGroups", "rds:ListTagsForResource"]
+    resources = ["*"]
+  }
+  statement {
+    sid       = "ReadImage"
+    actions   = ["ssm:GetParameter", "ssm:GetParameters"]
+    resources = [local.ami_parameter]
+  }
 }
 
 # Changing those same resources, and the state lock. Applied only after a
@@ -179,6 +222,48 @@ data "aws_iam_policy_document" "write" {
     sid       = "ManageWorkgroup"
     actions   = ["athena:*"]
     resources = [local.workgroup]
+  }
+  statement {
+    sid       = "CreateRuntime"
+    actions   = local.ec2_create_actions
+    resources = ["*"]
+    condition {
+      test     = local.this_region.test
+      variable = local.this_region.variable
+      values   = local.this_region.values
+    }
+  }
+  statement {
+    sid       = "ChangeRuntime"
+    actions   = local.ec2_change_actions
+    resources = ["*"]
+    condition {
+      test     = local.ours.test
+      variable = local.ours.variable
+      values   = local.ours.values
+    }
+  }
+  statement {
+    # Only the runtime's instance profile, and only to EC2
+    sid       = "AttachRuntimeRole"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.runtime.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ec2.amazonaws.com"]
+    }
+  }
+  statement {
+    sid       = "ManageStore"
+    actions   = ["rds:*"]
+    resources = local.rds_resources
+  }
+  statement {
+    # RDS creates and deletes the store's password secret as the caller
+    sid       = "StorePassword"
+    actions   = ["secretsmanager:CreateSecret", "secretsmanager:TagResource", "secretsmanager:DeleteSecret", "secretsmanager:DescribeSecret", "secretsmanager:RotateSecret"]
+    resources = [local.rds_secrets]
   }
 }
 
