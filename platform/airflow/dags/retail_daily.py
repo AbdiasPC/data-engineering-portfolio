@@ -23,7 +23,8 @@ that day through every layer of the lake (raw, bronze, silver, gold):
   the dashboards on it see the new day. It runs only after every dbt test has
   passed.
 * ``monitor`` runs whatever happened before it: it rolls the steps every task
-  recorded (``retail.ops``) up into the run's rows in the executions table,
+  recorded (``retail.ops``) up into the run's rows in ``retail_executions``
+  (in ``data_ops``, the Glue database shared by every project's monitoring),
   and fails if any table failed. ``fail_if_a_task_failed`` makes the run fail
   when a task failed without getting to record it (killed, out of memory):
   Airflow judges a run by its last tasks, and ``monitor`` alone could succeed.
@@ -59,6 +60,7 @@ LAKE_URL = os.environ.get("RETAIL_LAKE_URL", f"file://{DATA}/lake")
 STATE_URL = os.environ.get("RETAIL_STATE_URL", f"file://{DATA}/state")
 ON_S3 = LAKE_URL.startswith("s3://")
 CATALOG = os.environ.get("RETAIL_CATALOG_DATABASE", "retail_lake")  # Glue, S3 lakes only
+OPS_DATABASE = os.environ.get("RETAIL_OPS_DATABASE", "data_ops")  # every project's monitoring
 # DuckDB (dbt) reads S3 with keys only: on an S3 lake the task loads the current
 # session's short-lived keys into its own environment first. boto3 steps read
 # the session (AWS_PROFILE) directly.
@@ -152,7 +154,7 @@ with DAG(
         bash_command=(
             f"{BIN}/python -m retail.ops summarize --lake {LAKE_URL}"
             ' --execution-id "$AIRFLOW_CTX_DAG_RUN_ID" --fail-on-failure'
-            + (f" --catalog-database {CATALOG}" if ON_S3 else "")
+            + (f" --ops-database {OPS_DATABASE}" if ON_S3 else "")
         ),
         trigger_rule=TriggerRule.ALL_DONE,  # after a failure too: that's when it matters
     )

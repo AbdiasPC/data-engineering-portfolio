@@ -157,7 +157,7 @@ def table_input(store: S3Store, table: LandingTable) -> dict:
     layer = table.name.split("_", 1)[0]
     description = (
         f"Data operations monitor: {table.prefix}/ (see retail.ops)."
-        if layer == "ops"
+        if table.prefix.startswith("ops/")
         else f"{layer.capitalize()} layer: {table.prefix}/ (finished runs only)."
     )
     return {

@@ -121,7 +121,9 @@ jobs:
           print(f"{len(gold)} gold files published, {len(names)} tables in the catalog")
           # the operations monitor: every hop recorded, rolled up per execution and table
           import io, polars as pl
-          assert {"ops_step_details", "ops_executions"} <= names, names
+          ops_names = {t["Name"] for t in glue.get_tables(DatabaseName="data_ops")["TableList"]}
+          assert {"retail_step_details", "retail_executions"} <= ops_names, ops_names
+          assert not {"ops_step_details", "ops_executions"} & names, names
           s3 = boto3.client("s3", **aws)
           read = lambda k: pl.read_parquet(io.BytesIO(s3.get_object(Bucket="retail-lake", Key=k)["Body"].read()))
           ex = pl.concat([read(k) for k in keys if k.startswith("ops/executions/")])

@@ -21,6 +21,7 @@ The module is the same everywhere; only the provider settings change.
 | S3 bucket: the data lake | `retail-lake` | Versioning, with old versions expiring after 30 days. Raw landings (`raw/`) expire after 60 days. Encrypted at rest (SSE-S3). All public access blocked. Unfinished uploads cleaned up after 7 days. |
 | DynamoDB table: extraction state | `etl_control` | Key `source_table`, on-demand billing, point-in-time recovery. Holds each table's watermark and run lock. |
 | Glue catalog database | `retail_lake` | Where Athena will find the lake's tables in the cloud step. |
+| Glue catalog database | `data_ops` | Monitoring tables shared by every project (`retail_executions`, `retail_step_details`, …), from the `data_ops` module. |
 
 Everything is tagged with project, scenario, environment and `managed_by = terraform`.
 

@@ -83,7 +83,7 @@ def test_the_monitor_runs_after_everything_even_a_failure(dag):
     assert monitor.trigger_rule == "all_done"
     assert "retail.ops summarize" in monitor.bash_command
     assert '--execution-id "$AIRFLOW_CTX_DAG_RUN_ID" --fail-on-failure' in monitor.bash_command
-    assert "--catalog-database" not in monitor.bash_command  # folder lake: no Glue
+    assert "--ops-database" not in monitor.bash_command  # folder lake: no Glue
 
 
 def test_a_failed_task_fails_the_run_even_when_the_monitor_succeeds(dag):
@@ -156,7 +156,7 @@ def test_on_an_s3_lake_dbt_gets_keys_and_gold_is_cataloged(monkeypatch):
     assert 'eval "$(' in build.bash_command and "retail.awscreds" in build.bash_command
     assert build.env["DBT_TARGET"] == "s3"
     assert "--catalog-database retail_lake" in dag.get_task("publish_silver_gold").bash_command
-    assert "--catalog-database retail_lake" in dag.get_task("monitor").bash_command
+    assert "--ops-database data_ops" in dag.get_task("monitor").bash_command
 
 
 def test_a_local_lake_needs_no_keys(dag):

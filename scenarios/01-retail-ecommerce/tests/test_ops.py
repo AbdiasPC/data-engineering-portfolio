@@ -234,7 +234,7 @@ def test_ops_tables_are_cataloged_with_one_partition_per_day():
     with mock_aws():
         boto3.client("s3", region_name="us-east-1").create_bucket(Bucket="lake")
         glue = boto3.client("glue", region_name="us-east-1")
-        glue.create_database(DatabaseInput={"Name": "retail_lake"})
+        glue.create_database(DatabaseInput={"Name": "data_ops"})
         lake = open_store("s3://lake")
         recorder = ops.Recorder(lake, "extract", CTX)
         recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
@@ -243,16 +243,57 @@ def test_ops_tables_are_cataloged_with_one_partition_per_day():
 
         from retail import catalog
 
-        catalog.register(lake, glue, "retail_lake", ops.ops_tables(lake))
-        for name in ("ops_step_details", "ops_executions"):
-            table = glue.get_table(DatabaseName="retail_lake", Name=name)["Table"]
+        catalog.register(lake, glue, "data_ops", ops.ops_tables(lake))
+        for name in ("retail_step_details", "retail_executions"):
+            table = glue.get_table(DatabaseName="data_ops", Name=name)["Table"]
             assert [k["Name"] for k in table["PartitionKeys"]] == ["run_date"]
-            parts = glue.get_partitions(DatabaseName="retail_lake", TableName=name)["Partitions"]
+            parts = glue.get_partitions(DatabaseName="data_ops", TableName=name)["Partitions"]
             assert len(parts) == 1
-        spec = glue.get_table(DatabaseName="retail_lake", Name="ops_executions")["Table"]
+        spec = glue.get_table(DatabaseName="data_ops", Name="retail_executions")["Table"]
         columns = {c["Name"]: c["Type"] for c in spec["StorageDescriptor"]["Columns"]}
         assert columns["started_at"] == "timestamp" and columns["rows_out"] == "bigint"
-        assert {"layer", "schema_name", "table_name", "status"} <= set(columns)
+        assert {"project", "layer", "schema_name", "table_name", "status"} <= set(columns)
+        assert "Data operations monitor" in spec["Description"]
+
+
+def test_the_first_home_of_the_tables_is_cleaned_up():
+    with mock_aws():
+        glue = boto3.client("glue", region_name="us-east-1")
+        glue.create_database(DatabaseInput={"Name": "retail_lake"})
+        glue.create_table(DatabaseName="retail_lake", TableInput={"Name": "ops_executions"})
+        glue.create_table(DatabaseName="retail_lake", TableInput={"Name": "silver_orders"})
+        assert ops.retire_legacy_tables(glue) == ["ops_executions"]
+        assert ops.retire_legacy_tables(glue) == []  # nothing left: a no-op
+        names = [t["Name"] for t in glue.get_tables(DatabaseName="retail_lake")["TableList"]]
+        assert names == ["silver_orders"]
+
+
+def test_every_row_names_its_project():
+    row = step("extract", "raw_orders")
+    assert row["project"] == "retail"
+    out = ops.summarize(ops.steps_frame([row]))
+    assert out["project"].to_list() == ["retail"]
+
+
+def test_steps_recorded_before_the_project_column_still_name_their_project(lake):
+    """Step files written before ``project`` existed lack the column; their
+    executions are summarized as this project's, not with an empty project."""
+    for execution in ("before", "after"):
+        recorder = ops.Recorder(lake, "extract", ops.Context(execution, "make", "retail", 1))
+        recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
+        recorder.flush()
+    (old,) = ops.step_keys(lake, execution_id="before")
+    lake.put(old, _parquet(pl.read_parquet(io.BytesIO(lake.get(old))).drop("project")))
+
+    assert ops.read_steps(lake, [old])["project"].to_list() == ["retail"]
+    out = ops.summarize(steps_of(lake))
+    assert out.sort("execution_id")["project"].to_list() == ["retail", "retail"]
+
+
+def _parquet(df: pl.DataFrame) -> bytes:
+    buffer = io.BytesIO()
+    df.write_parquet(buffer)
+    return buffer.getvalue()
 
 
 def test_the_step_schema_round_trips_through_parquet(lake):

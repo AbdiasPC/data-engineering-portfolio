@@ -57,6 +57,13 @@ module "retail_data" {
   allow_destroy = true
 }
 
+module "data_ops" {
+  source = "../../modules/data_ops"
+
+  catalog_account_id = "000000000000"
+  tag_catalog        = false
+}
+
 output "lake_url" {
   value = module.retail_data.lake_url
 }
@@ -67,4 +74,8 @@ output "state_url" {
 
 output "catalog_database" {
   value = module.retail_data.catalog_database
+}
+
+output "ops_database" {
+  value = module.data_ops.database
 }
