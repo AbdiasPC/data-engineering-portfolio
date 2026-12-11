@@ -58,7 +58,7 @@ docs/        case-study template for the portfolio website (not published yet)
 - **Business first:** every project states who pays, what problem costs money today, and which metrics show it's solved.
 - **Reproducible data:** the same seed produces the same data everywhere, so results can be checked and compared.
 - **Tested against the truth:** pipelines are verified against what the simulator knows really happened, including every injected fault.
-- **Local first, cloud validated:** projects run free on a laptop and in CI; cloud runs are time-boxed and built with cost guards.
+- **Built locally, run in the cloud:** every project is developed and tested free on a laptop and in CI, then runs on AWS with no stored keys, no open ports and a budget, and can be paused.
 
 ## How this was built: AI-assisted, human-directed
 

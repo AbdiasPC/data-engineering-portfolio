@@ -1,14 +1,15 @@
-"""Superset settings for the local BI prototype (make bi-up).
+"""Superset settings for the retail dashboards (make runtime-bi).
 
-Single container, metadata in a SQLite file under data/superset, so dashboards
-and users survive restarts. Fine for one person on a laptop; a shared or
-production setup would use Postgres for metadata and Redis for caching.
+One container in the runtime's Compose project, metadata in a SQLite file
+under data/superset, so dashboards and users survive restarts. Enough for a
+few users; a larger setup would use Postgres for metadata and Redis for
+caching.
 """
 
 import os
 
-# Signs sessions and encrypts stored secrets. make bi-up generates one per
-# machine (data/superset/secret_key); it never goes in git.
+# Signs sessions and encrypts stored secrets. Generated once per machine into
+# data/runtime/secrets.env (platform/runtime/write-env.sh); never in git.
 SECRET_KEY = os.environ["SUPERSET_SECRET_KEY"]
 
 SUPERSET_HOME = os.environ.get("SUPERSET_HOME", "/app/superset_home")

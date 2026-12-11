@@ -80,7 +80,7 @@ def main(allow_empty: bool = False) -> int:
         db.session.query(Dashboard).filter(Dashboard.slug.like("retail-%")).order_by("id").all()
     )
     if not dashboards:
-        print("No retail dashboards found: run make bi-up first.")
+        print("No retail dashboards found: run make runtime-bi first.")
         return 1
     for dashboard in dashboards:
         print(f"\n{dashboard.dashboard_title}")
@@ -113,6 +113,6 @@ if __name__ == "__main__":
     from superset.extensions import security_manager
     from superset.utils.core import override_user
 
-    # Queries run as a user (permissions, row-level security): the admin from make bi-up
+    # Queries run as a user (permissions, row-level security): the admin from make runtime-bi
     with app.test_request_context(), override_user(security_manager.find_user("admin")):
         sys.exit(main(allow_empty="--allow-empty" in sys.argv))

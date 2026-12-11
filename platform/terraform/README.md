@@ -46,7 +46,7 @@ make infra-plan      # what Terraform would change: nothing, if all is in sync
 | `make floci-down` | Stops Floci. Its data stays in `data/floci` for the next `make infra-up`. |
 | `make infra-destroy` | Deletes the bucket, table and catalog, **with their data**. |
 
-Terraform itself comes from `make tools` (pinned version, checksum verified), like kind and Helm. The local state file lives in `envs/local` and is git-ignored.
+Terraform itself comes from `make tools` (pinned version, checksum verified), like the AWS CLI. The local state file lives in `envs/local` and is git-ignored.
 
 ## Run it on AWS
 
@@ -92,7 +92,7 @@ make ingest ON_AWS=1     # store and clickstream into s3://retail-lake-<account>
 make transform ON_AWS=1  # dbt reads bronze from S3 and builds silver and gold
 ```
 
-The source store (Postgres) and the dbt warehouse (DuckDB) stay on your machine; only the lake and the watermarks move to AWS. The make targets load the CLI login's temporary keys into each command's environment without printing them, and boto3 and DuckDB read them from there. The keys are short-lived and are not refreshed during a run: if a long run stops with an expired-token error, run `make aws-login` and start it again. Extraction resumes from the last saved watermarks.
+These targets run the pipeline from your machine against the real lake, which is handy for trying a step by hand; the scheduled pipeline runs on the VM (below). The make targets load the CLI login's temporary keys into each command's environment without printing them, and boto3 and DuckDB read them from there. The keys are short-lived and are not refreshed during a run: if a long run stops with an expired-token error, run `make aws-login` and start it again. Extraction resumes from the last saved watermarks.
 
 ### Querying gold with Athena
 
@@ -131,13 +131,9 @@ There's no SSH and no open port. Every session goes through **Systems Manager** 
 | `make project-pause` | Stops the VM, then the database. Compute stops being charged; the disks and database storage still are, about $5 a month. AWS starts a stopped database again after 7 days, so run it again by then. |
 | `make project-resume` | Starts the database, waits for it, then starts the VM. |
 
-Running all month costs about $82, paid from the account's credits: the VM about $62, the database about $14 with storage, the VM's disk $2.40, its public IPv4 address $3.65 and the password secret $0.40. A NAT gateway instead of the public address would add about $33; the security group already lets nothing in. The account's monthly budget is $50, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
+Running all month costs about $82, paid from the account's credits: the VM about $62, the database about $14 with storage, the VM's disk $2.40, its public IPv4 address $3.65 and the password secret $0.40. A NAT gateway instead of the public address would add about $33; the security group already lets nothing in. The account's monthly budget is $90, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
-
-## Airflow on Floci
-
-The DAG reads the lake and state locations from `RETAIL_LAKE_URL` and `RETAIL_STATE_URL`. Uncomment the Floci block in [`../airflow/values.yaml`](../airflow/values.yaml), then run `make airflow-up`. Floci joins the cluster's network as `floci`.
 
 ## Checks
 
