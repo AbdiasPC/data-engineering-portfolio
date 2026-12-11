@@ -1,33 +1,37 @@
-name: Airflow on kind
+name: Runtime on Docker Compose
 
-# End-to-end check of the local platform, with the same make targets used on a
-# laptop: create the kind cluster, build and deploy Airflow, run one simulated
-# day of the retail pipeline, and check the warehouse it builds.
+# The runtime the VM runs (platform/runtime/compose.yaml), end to end, with the
+# same make targets, in local mode: start Airflow, run one simulated day of the
+# retail pipeline, check the warehouse and the monitoring it built, then start
+# Superset on it, run every chart and open every dashboard in a browser. The
+# screenshots are kept as an artifact of the run.
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - platform/airflow/**
+      - platform/runtime/**
+      - platform/superset/**
       - scenarios/01-retail-ecommerce/**
       - simulator/**
       - Makefile
       - pyproject.toml
       - uv.lock
       - .dockerignore
-      - .github/workflows/airflow-kind.yml
+      - .github/workflows/runtime.yml
 
 permissions:
   contents: read
 
 concurrency:
-  group: airflow-kind-${{ github.ref }}
+  group: runtime-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  smoke-test:
-    name: Run the retail DAG on kind
+  runtime:
+    name: Airflow and Superset on Compose
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,10 +49,6 @@ jobs:
           uv export --frozen --no-emit-project --no-hashes -o "$RUNNER_TEMP/constraints.txt"
           pip install -e . --constraint "$RUNNER_TEMP/constraints.txt"
 
-      # kind, kubectl and helm come from `make tools`, as on a laptop
-      - name: Download kind, kubectl and helm
-        run: make tools
-
       - name: Start the store database and load test data
         run: |
           make db-up
@@ -60,21 +60,16 @@ jobs:
           from olist_fixture import write_fixture
           write_fixture(Path('data/olist'))"
           make backfill BIN="$(dirname "$(which python)")" REPLAY_DAYS=3
-          # Airflow runs as its own user inside the cluster: let it write to data/
-          chmod -R a+rwX data
 
-      - name: Create the cluster
-        run: make cluster-up
-
-      - name: Build and deploy Airflow
-        run: make airflow-up
+      - name: Start Airflow
+        run: make runtime-up
 
       - name: Run one simulated day
         run: |
           make airflow-trigger
           make airflow-wait
 
-      - name: Check the warehouse
+      - name: Check the warehouse and the monitoring
         run: |
           python - <<'PY'
           import duckdb
@@ -97,13 +92,32 @@ jobs:
           assert tasks >= {"extract", "load_bronze", "compact", "dbt", "publish"}, tasks
           PY
 
+      - name: Start Superset with the generated dashboards
+        run: make runtime-bi
+
+      - name: Every chart runs through Superset
+        # the test data is tiny: some charts have nothing to show, but none may error
+        run: make bi-check BI_CHECK_ARGS=--allow-empty
+
+      - name: Every dashboard renders in a browser
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+          SUPERSET_ADMIN_PASSWORD="$(sed -n 's/^SUPERSET_ADMIN_PASSWORD=//p' data/runtime/secrets.env)" \
+            python platform/superset/check_ui.py --out data/bi/screenshots
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dashboard-screenshots
+          path: data/bi/screenshots/
+          if-no-files-found: ignore
+
       - name: Diagnostics
         if: failure()
         run: |
-          export PATH="$PWD/.tools/bin:$PATH"
-          kubectl get pods --all-namespaces
-          kubectl describe pods --namespace airflow | tail -n 200
-          pod=$(kubectl get pod --namespace airflow -l component=scheduler -o name | head -1)
-          kubectl logs --namespace airflow "$pod" -c scheduler --tail=200 || true
-          kubectl exec --namespace airflow "$pod" -c scheduler -- \
-            sh -c 'for f in $(find /opt/airflow/logs -name "*.log" | sort); do echo "== $f"; tail -n 60 "$f"; done' || true
+          compose="docker compose -f platform/runtime/compose.yaml --env-file data/runtime/runtime.env"
+          $compose ps -a || true
+          $compose logs --tail=150 || true
+          for f in $(find data/airflow/logs -name "*.log" | sort); do echo "== $f"; tail -n 60 "$f"; done

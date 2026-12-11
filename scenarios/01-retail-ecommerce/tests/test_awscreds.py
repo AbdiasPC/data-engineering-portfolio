@@ -1,10 +1,13 @@
 """Credentials as shell exports, for DuckDB inside Airflow tasks."""
 
+import json
 import subprocess
 
 import boto3
+import psycopg
+from botocore.stub import Stubber
 
-from retail.awscreds import exports
+from retail.awscreds import database_url, exports
 
 
 def test_session_credentials_become_quoted_exports():
@@ -38,3 +41,21 @@ def test_nothing_is_printed_without_credentials(monkeypatch, tmp_path):
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     assert exports(boto3.Session()) == ""
+
+
+def test_the_store_url_carries_the_current_password_quoted():
+    client = boto3.client("secretsmanager", region_name="us-east-2")
+    arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:rds!db-1"
+    secret = {"username": "retail", "password": "p@ss:w/rd#?&"}
+    with Stubber(client) as stub:
+        stub.add_response(
+            "get_secret_value",
+            {"SecretString": json.dumps(secret)},
+            {"SecretId": arn},
+        )
+        url = database_url(arn, "store.example.internal:5432", client=client)
+    assert url.endswith("@store.example.internal:5432/retail?sslmode=require")
+    # libpq reads back the exact password, special characters included
+    params = psycopg.conninfo.conninfo_to_dict(url)
+    assert params["user"] == "retail" and params["password"] == "p@ss:w/rd#?&"
+    assert params["host"] == "store.example.internal" and params["sslmode"] == "require"
