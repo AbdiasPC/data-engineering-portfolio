@@ -16,6 +16,34 @@ Each project starts from a business problem, not a tool. A shared simulator gene
 
 Each project adds one new skill on top of the shared foundation, so they're best read in order.
 
+## Project 01 at a glance
+
+A Postgres store replays 90 days of real Olist orders, one simulated day at a time, while a simulator sends web events with realistic faults. The pipeline turns both into a star schema and dashboards, locally and on AWS, from the same code.
+
+```mermaid
+flowchart LR
+    store[("Postgres store<br/>Olist replay")] -- "incremental extract<br/>(watermarks)" --> raw
+    web["Web events<br/>(late, duplicated,<br/>schema change)"] --> raw
+    subgraph lake ["Lake: local folder or S3"]
+        raw["raw<br/>JSON Lines"] --> bronze["bronze<br/>Parquet"]
+        bronze -- dbt --> silver["silver<br/>latest rows"] -- dbt --> gold["gold<br/>star schema"]
+    end
+    gold --> query["DuckDB locally,<br/>Athena + Glue on AWS"] --> bi["Superset<br/>dashboards"]
+    airflow["Airflow"] -. "runs every step" .-> lake
+    terraform["Terraform from CI"] -. "creates S3, DynamoDB,<br/>Glue, Athena" .-> lake
+```
+
+[![Sales dashboard](scenarios/01-retail-ecommerce/bi/screenshots/sales.png)](scenarios/01-retail-ecommerce/bi/)
+<sub>The sales dashboard in Superset, captured partway through the replay. [All five dashboards](scenarios/01-retail-ecommerce/bi/).</sub>
+
+| Result | Evidence |
+|---|---|
+| **Same numbers locally and on AWS** | GMV R$12,736,812.37, net revenue R$14,739,178.68, 92,909 orders, 92.2% delivered on time: identical in the local lake, the S3 lake and the dashboards on Athena ([comparison](scenarios/01-retail-ecommerce/README.md#results-the-cloud-gives-the-same-numbers)) |
+| **Tested data** | dbt builds 26 models and 2 seeds and runs 93 tests on the full dataset. All pass, with one known warning: 139 Olist orders whose milestones are out of order |
+| **Tested code** | 231 Python tests, including extraction against a real Postgres, run in CI on every pull request. Airflow, Superset and Terraform each have their own end-to-end CI job |
+| **Dashboards that answer** | 5 Superset dashboards; all 33 charts return data through Athena |
+| **Real AWS cost** | **$0.02** from December 6 to 10, 2026 (AWS's own estimate), under a $5 budget and a 1 GB scan limit per Athena query |
+
 ## Repository layout
 
 ```
@@ -55,7 +83,7 @@ I built this portfolio with [Claude](https://claude.com) as an AI pair programme
 - I reviewed and merged every pull request myself.
 - I ran each step on my own machine against the full real dataset, and that's where real problems surfaced:
   - Olist's orders almost stop in September 2018, which would have left the last weeks of the replay empty. The replay now ends at the last busy day.
-  - The silver layer failed its relationship tests on real data: items and payments without their orders. The cause was each table cutting its extraction at a slightly different moment, and the fix was one shared cutoff per run.
+  - The silver layer failed its relationship tests on real data: items and payments without their orders. The cause was each table cutting its extraction at a slightly different moment. The fix was one shared cutoff per run, and later one database snapshot for all tables, so a commit landing between two table reads can't split an order either.
   - Setup failed on my Mac (wrong Python version, a missing Kaggle dependency). Both are now fixed in the repository, so `make setup` works on a clean machine.
 - I set up and secured the AWS account myself (MFA, budget) and ran every cloud step from my own terminal. That's where the cloud problems surfaced:
   - The new AWS sign-up has no root user, so the usual setup advice didn't apply. Access was redesigned around `aws login`.
