@@ -1,5 +1,7 @@
 -- One row per order: an accumulating snapshot of its milestones, rebuilt as
--- orders move from created to delivered. Durations are in days.
+-- orders move from created to delivered. Durations are in days, and empty
+-- until the order reaches the milestone. Soft-deleted orders, items, payments
+-- and reviews are left out.
 with items as (
     select
         order_id,
@@ -11,6 +13,7 @@ with items as (
         -- the earliest deadline for the seller(s) to hand the order to the carrier
         min(shipping_limit_at) as seller_deadline_at
     from {{ ref('silver_order_items') }}
+    where not is_deleted
     group by order_id
 ),
 distances as (
@@ -27,11 +30,13 @@ payments as (
         coalesce(sum(amount) filter (where payment_type = 'voucher'), 0) as voucher_amount,
         count(*) filter (where payment_type = 'voucher') as voucher_payments
     from {{ ref('silver_payments') }}
+    where not is_deleted
     group by order_id
 ),
 reviews as (
     select order_id, avg(score) as review_score
     from {{ ref('silver_reviews') }}
+    where not is_deleted
     group by order_id
 ),
 purchase_session as (
@@ -54,9 +59,17 @@ base as (
         o.shipped_at,
         o.delivered_at,
         o.estimated_delivery_at,
-        round(greatest(epoch(o.approved_at - o.purchased_at), 0) / 86400, 2) as days_to_approve,
-        round(greatest(epoch(o.shipped_at - o.purchased_at), 0) / 86400, 2) as days_to_ship,
-        round(greatest(epoch(o.delivered_at - o.purchased_at), 0) / 86400, 2) as days_to_deliver,
+        -- greatest() skips nulls in DuckDB (greatest(null, 0) = 0), so check the
+        -- milestone first: an order not yet delivered has no delivery time.
+        case when o.approved_at is not null
+            then round(greatest(epoch(o.approved_at - o.purchased_at), 0) / 86400, 2) end
+            as days_to_approve,
+        case when o.shipped_at is not null
+            then round(greatest(epoch(o.shipped_at - o.purchased_at), 0) / 86400, 2) end
+            as days_to_ship,
+        case when o.delivered_at is not null
+            then round(greatest(epoch(o.delivered_at - o.purchased_at), 0) / 86400, 2) end
+            as days_to_deliver,
         case when o.delivered_at is not null
             then o.delivered_at > o.estimated_delivery_at end as is_late,
         -- promise accuracy: negative = delivered before the promised date
@@ -70,10 +83,9 @@ base as (
         round(epoch(o.delivered_at - o.shipped_at) / 86400, 2) as carrier_transit_days,
         case when o.shipped_at is not null
             then o.shipped_at > i.seller_deadline_at end as is_seller_late,
-        case
-            when o.delivered_at is null or o.delivered_at <= o.estimated_delivery_at then null
-            when o.shipped_at > i.seller_deadline_at then 'seller'
-            else 'carrier'
+        -- only when is_late is true: no cause without a delivery and a promise
+        case when o.delivered_at > o.estimated_delivery_at then
+            case when o.shipped_at > i.seller_deadline_at then 'seller' else 'carrier' end
         end as late_cause,
         d.max_distance_km,
         r.review_score,
@@ -99,6 +111,7 @@ base as (
     left join reviews as r using (order_id)
     left join purchase_session as s using (order_id)
     left join distances as d using (order_id)
+    where not o.is_deleted
 ),
 with_history as (
     -- The customer's previous order, to see whether vouchers follow a bad experience

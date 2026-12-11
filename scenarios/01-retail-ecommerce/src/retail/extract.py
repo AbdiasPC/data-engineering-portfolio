@@ -10,7 +10,9 @@ Each run, per table:
    stamped *before* the last watermark is still caught. A first run reads
    everything.
 3. **Read** changed rows in pages (keyset pagination on the watermark column
-   and primary key), read-only and with a statement timeout.
+   and primary key), read-only and with a statement timeout. All tables of a
+   run are read in one ``REPEATABLE READ`` transaction, so they all see the
+   store at the same instant.
 4. **Land** the rows untouched, as gzipped JSON Lines, plus a
    ``_manifest.json`` in
    ``raw/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/``. The manifest
@@ -236,20 +238,24 @@ def extract_all(
     unknown = set(names) - set(config)
     if unknown:
         raise ValueError(f"unknown tables: {sorted(unknown)}")
-    # One cutoff for every table. Each table taking its own "now" a few
-    # seconds apart could put a store transaction inside one table's window
-    # and outside the next one's, e.g. an order's items without the order.
-    now = conn.execute("SELECT now()").fetchone()[0]
     results = []
-    for name in names:
-        started_at = datetime.now(UTC)
-        try:
-            results.append(extract_table(conn, config[name], state, lake, full=full, now=now))
-        except BaseException as error:
-            ops.tag(error, *ops.extract_target(name), started_at=started_at)
-            raise
-        if on_result:
-            on_result(results[-1])
+    # One snapshot for every table. Reading each table in its own transaction,
+    # a store commit landing between two reads could put an order's items in
+    # this run without the order. now() is the transaction's start, so it is
+    # also the one cutoff every table shares. Each table's read becomes a
+    # savepoint inside this transaction.
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        now = conn.execute("SELECT now()").fetchone()[0]
+        for name in names:
+            started_at = datetime.now(UTC)
+            try:
+                results.append(extract_table(conn, config[name], state, lake, full=full, now=now))
+            except BaseException as error:
+                ops.tag(error, *ops.extract_target(name), started_at=started_at)
+                raise
+            if on_result:
+                on_result(results[-1])
     return results
 
 

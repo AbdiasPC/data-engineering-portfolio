@@ -1,13 +1,13 @@
 # 01 · Retail e-commerce
 
 **Market:** retail / e-commerce
-**Status:** pipeline, dashboards and the AWS window done; CI against AWS next. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
+**Status:** pipeline, dashboards, the AWS window and CI against AWS done. The [AWS case study](#on-aws-case-study) has the results and the design decisions.
 
 ## Business problem
 
-Orders keep changing after purchase: they're approved, shipped, delivered, canceled or reviewed days later. Leadership can't trust daily revenue, margin and delivery numbers, and the commercial team rebuilds reports by hand. The goal is trusted revenue, margin, customer and delivery metrics every morning.
+Orders keep changing after purchase: they're approved, shipped, delivered, canceled or reviewed days later. Leadership can't trust daily revenue and delivery numbers, and the commercial team rebuilds reports by hand. The goal is trusted revenue, customer and delivery metrics every morning.
 
-**Who pays:** the shopper. **Key metrics:** revenue, average order value, margin by category, repeat-purchase rate, on-time delivery, conversion by channel.
+**Who pays:** the shopper. **Key metrics:** revenue (GMV and net revenue) by category, average order value, repeat-purchase rate, on-time delivery, conversion by channel.
 
 ## Data
 
@@ -35,7 +35,7 @@ Every layer lives in one lake, a folder locally or an S3 bucket on AWS:
                     Superset dashboards ──── SQL ────────────▶ Athena (workgroup with a scan limit)
 ```
 
-dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS resources come from Terraform; Airflow runs the same steps on a schedule.
+dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS data resources come from Terraform (only the account's MFA and budget were set up by hand); Airflow runs the same steps on a schedule.
 
 ## Progress
 
@@ -56,7 +56,7 @@ dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on eve
 | BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
 | Operations monitor (`ops.py`, [below](#data-operations-monitor)) | Every hop between layers recorded as a step; rolled up into one row per execution and table, with failures failing the run. In the lake and the Glue catalog | Done |
 | Cloud window ([case study](#on-aws-case-study)) | The lake, state, catalog and Athena on real AWS, built by Terraform; the dashboards run on Athena and match local to the cent. Redshift and Amazon Quick were evaluated and left out, with the reasons | Done |
-| CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Next |
+| CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Done |
 
 ## Run it locally
 
@@ -122,7 +122,7 @@ bronze/rds/<table>/ingest_date=YYYY-MM-DD/run_id=<id>/part-0000.parquet    + _ma
 For each table (configured in `config/tables.toml`):
 
 1. **Lock** the table and read its watermark (`data/state/<table>.json`, or DynamoDB).
-2. **Window:** rows with `updated_at` in *(watermark − 10 min, database now − 30 s]*, with **one "now" for every table of a run**, so all tables are cut at the same moment and a store transaction (an order with its items, payments and status history) is never split across tables. The 30 s lag leaves transactions still committing out of this run. The 10 min overlap rereads a little, so a slow transaction stamped before the last watermark is still caught; the tests reproduce that bug without the overlap and show the fix.
+2. **Window:** rows with `updated_at` in *(watermark − 10 min, database now − 30 s]*, with **one "now" for every table of a run**, and all tables are read in **one `REPEATABLE READ` snapshot**. All tables are cut at the same moment and see the store at the same instant, so a store transaction (an order with its items, payments and status history) is never split across tables, even if it commits while the run is between two tables. The 30 s lag leaves transactions still committing out of this run. The 10 min overlap rereads a little, so a slow transaction stamped before the last watermark is still caught; the tests reproduce that bug without the overlap and show the fix.
 3. **Read** in pages of 50,000 rows ordered by `updated_at` and primary key, in a read-only transaction with a 60 s timeout.
 4. **Land** the rows as gzipped JSON Lines, exactly as the database returned them, then the manifest. It records the window, row count, size and each file's column types.
 5. **Commit** the watermark only after the manifest exists. A crash before that leaves files without a manifest, which downstream ignores, and the next run rereads the same window.
@@ -191,7 +191,7 @@ The same `make transform` builds the gold schema: the tables a dashboard reads.
 | `dim_product` | One row per product **and price version** (SCD2) | `valid_from`, `valid_to`, `is_current`, category in English |
 | `dim_customer` | One row per person (`customer_unique_id`) | Latest address and map point, region, first order, repeat buyer flag |
 | `dim_seller`, `dim_channel`, `dim_date` | One row per seller, channel, day | Region; channel group and paid flag; calendar attributes |
-| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight, voucher spend |
+| `agg_daily_sales` | Day × category × customer region × seller region | Orders, items, GMV, net revenue, freight, voucher spend (order counts don't add up across rows) |
 | `agg_funnel_daily` | Day × channel × device | Sessions at each funnel step |
 
 **Two revenue numbers, on purpose:**
@@ -200,6 +200,10 @@ The same `make transform` builds the gold schema: the tables a dashboard reads.
 - **Net revenue** = item price + freight, only for orders that weren't canceled or unavailable. It measures what the business actually keeps.
 
 The gap between them is cancellations plus freight, and a dashboard that shows only one hides that story.
+
+**No margin:** Olist has prices and freight but no product costs, so margin can't be computed without inventing a cost. Net revenue by category is the closest honest measure.
+
+**Soft deletes:** silver keeps soft-deleted rows, flagged `is_deleted`, so the lake still shows what the store did. The gold facts leave out deleted orders, items, payments and reviews; dimensions keep deleted rows, because past sales still point to them.
 
 **Voucher spend** is kept as its own measure, not subtracted from net revenue, because Olist doesn't say who funds its vouchers. `fact_order_fulfillment` has each order's voucher amount, its share of the payment, and the customer's previous order (late? review score?). `fact_order_items` spreads the voucher over the order's items by value, so spend can be cut by category and seller. If vouchers are a platform cost, net revenue after vouchers is `net_revenue - voucher_spend`.
 
@@ -294,7 +298,7 @@ Every step was run on the real account and compared with the local build of the 
 
 The middle column is the warehouse rebuilt from the S3 lake; the last is Superset's charts answered by Athena from the published gold files.
 
-- The dbt build on the S3 lake passed all 120 tests, with one known warning (139 Olist orders whose milestones are out of order).
+- The dbt build on the S3 lake built 26 models and 2 seeds and ran 93 tests: all passed, with one known warning (139 Olist orders whose milestones are out of order).
 - All 33 dashboard charts returned data through Athena (`make bi-check`).
 - A query by region in the Athena console ran in about 0.6 seconds and scanned about 120 KB, because Athena reads only the Parquet columns a query needs.
 
@@ -316,7 +320,7 @@ The middle column is the warehouse rebuilt from the S3 lake; the last is Superse
 - Query results and old object versions expire.
 - DynamoDB bills per request.
 
-With a gold layer of a few MB, the whole window is expected to cost cents.
+With a gold layer of a few MB, the whole window was expected to cost cents. **Actual cost: $0.02** from December 6 to 10, 2026, by AWS's own estimate (Billing → Credits, which covered it).
 
 **Superset on Athena instead of Amazon Quick.** On this account's plan, Quick Free and Plus don't include dashboards; authoring them needs Quick Enterprise, about $40 per user per month plus a $250 per account per month fee. The dashboards were already defined as code, so pointing them at Athena gives the same pattern, a BI tool over the lake through its SQL engine, for about $0. Switching between DuckDB and Athena changes only the connection: the charts, measures and filters are the same files.
 
