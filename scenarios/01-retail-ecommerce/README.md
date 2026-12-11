@@ -319,7 +319,7 @@ The middle column is the warehouse rebuilt from the S3 lake; the last is Superse
 - Query results and old object versions expire.
 - DynamoDB bills per request.
 
-With a gold layer of a few MB, the whole window is expected to cost cents.
+With a gold layer of a few MB, the whole window was expected to cost cents. **Actual cost: $0.02** from December 6 to 10, 2026, by AWS's own estimate (Billing → Credits, which covered it).
 
 **Superset on Athena instead of Amazon Quick.** On this account's plan, Quick Free and Plus don't include dashboards; authoring them needs Quick Enterprise, about $40 per user per month plus a $250 per account per month fee. The dashboards were already defined as code, so pointing them at Athena gives the same pattern, a BI tool over the lake through its SQL engine, for about $0. Switching between DuckDB and Athena changes only the connection: the charts, measures and filters are the same files.
 
