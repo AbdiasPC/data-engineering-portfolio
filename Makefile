@@ -434,10 +434,12 @@ VM_REPO := /srv/portfolio
 VM_REPO_URL ?= https://github.com/AbdiasPC/data-engineering-portfolio.git
 VM_REF ?= main
 
+# CMD reaches the script through the environment, so its quotes stay as typed
+vm-run: export VM_CMD = $(CMD)
 vm-run: ## Run CMD in the repository on the VM, e.g. make vm-run CMD='make runtime-ps'
-	@test -n "$(CMD)" || { echo "What to run? make vm-run CMD='make runtime-ps'"; exit 1; }
+	@test -n "$$VM_CMD" || { echo "What to run? make vm-run CMD='make runtime-ps'"; exit 1; }
 	@$(FIND_VM); AWS="$(AWS_ME)" VM_REPO=$(VM_REPO) VM_REPO_URL=$(VM_REPO_URL) \
-		platform/runtime/vm-run.sh $$id "$(CMD)"
+		platform/runtime/vm-run.sh $$id "$$VM_CMD"
 
 vm-deploy: ## Check out VM_REF (default main) on the VM and (re)start Airflow and Superset there
 	@$(MAKE) --no-print-directory vm-run CMD='git fetch --quiet origin && git checkout --quiet --detach origin/$(VM_REF) \
