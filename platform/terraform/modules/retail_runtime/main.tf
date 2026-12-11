@@ -86,10 +86,19 @@ resource "aws_vpc_security_group_ingress_rule" "db_from_vm" {
 
 # --- The VM ----------------------------------------------------------------------
 
-# Latest Amazon Linux 2023 for Graviton. Read once: a newer image doesn't
-# replace the running VM (see ignore_changes below).
+# Latest Amazon Linux 2023 for the instance type's processor. Read once: a
+# newer image doesn't replace the running VM (see ignore_changes below).
+data "aws_ec2_instance_type" "vm" {
+  instance_type = var.instance_type
+}
+
+locals {
+  arch      = contains(data.aws_ec2_instance_type.vm.supported_architectures, "arm64") ? "arm64" : "x86_64"
+  burstable = data.aws_ec2_instance_type.vm.burstable_performance_supported
+}
+
 data "aws_ssm_parameter" "ami" {
-  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${local.arch}"
 }
 
 resource "aws_instance" "vm" {
@@ -103,10 +112,13 @@ resource "aws_instance" "vm" {
   # times more); the security group lets nothing in.
   associate_public_ip_address = true
 
-  # Burst only from earned credits: a runaway task slows down instead of
-  # adding charges.
-  credit_specification {
-    cpu_credits = "standard"
+  # On burstable (t) types, burst only from earned credits: a runaway task
+  # slows down instead of adding charges. Flex types have no credits to set.
+  dynamic "credit_specification" {
+    for_each = local.burstable ? [1] : []
+    content {
+      cpu_credits = "standard"
+    }
   }
 
   # IMDSv2 only. Hop limit 2 so containers on the VM can reach the role's

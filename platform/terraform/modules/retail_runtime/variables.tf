@@ -10,14 +10,9 @@ variable "instance_profile_name" {
 }
 
 variable "instance_type" {
-  description = "VM size. 4 GiB fits Airflow and Superset side by side."
+  description = "VM size. 4 GiB fits Airflow and Superset side by side. The account's Free plan only launches free-tier types; c7i-flex.large is the one with 4 GiB."
   type        = string
-  default     = "t4g.medium"
-
-  validation {
-    condition     = can(regex("^t4g\\.", var.instance_type))
-    error_message = "The VM runs the arm64 image and standard CPU credits: pick a t4g size."
-  }
+  default     = "c7i-flex.large"
 }
 
 variable "disk_gb" {

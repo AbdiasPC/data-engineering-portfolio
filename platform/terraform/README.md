@@ -113,7 +113,7 @@ The pipeline's runtime lives on the account too, from the `retail_runtime` modul
 
 | Resource | Name | Settings |
 |---|---|---|
-| EC2 instance | `retail-runtime` | `t4g.medium` (2 vCPU, 4 GiB, Graviton), Amazon Linux 2023, 30 GB encrypted gp3 disk. Standard CPU credits, so a runaway task slows down instead of adding charges. IMDSv2 only. First boot installs Docker, Compose, Buildx (checksums pinned), git and make. |
+| EC2 instance | `retail-runtime` | `c7i-flex.large` (2 vCPU, 4 GiB, x86), Amazon Linux 2023, 30 GB encrypted gp3 disk. The account is on AWS's Free plan, which launches only free-tier types, and this is the one with 4 GiB; on a paid plan a `t4g.medium` (Graviton) does the same for about $37 less a month. On burstable `t` types the module sets standard CPU credits, so a runaway task slows down instead of adding charges. IMDSv2 only. First boot installs Docker, Compose, Buildx (checksums pinned), git and make. |
 | Security group | `retail-runtime-vm` | **No inbound rule.** Outbound only, for packages, images and AWS APIs. |
 | RDS PostgreSQL 16 | `retail-runtime-store` | `db.t4g.micro`, 20 GB encrypted gp3, not public, in the VM's zone. The password is created by RDS and kept in Secrets Manager; it's never in Terraform's state. Deletion protection, a final snapshot, 1 day of backups. |
 | Security group | `retail-runtime-db` | PostgreSQL (5432) from the VM's security group only. |
@@ -131,7 +131,7 @@ There's no SSH and no open port. Every session goes through **Systems Manager** 
 | `make project-pause` | Stops the VM, then the database. Compute stops being charged; the disks and database storage still are, about $5 a month. AWS starts a stopped database again after 7 days, so run it again by then. |
 | `make project-resume` | Starts the database, waits for it, then starts the VM. |
 
-Running all month costs about $46: the VM about $25, the database about $14 with storage, the VM's disk $2.40 and its public IPv4 address $3.65. A NAT gateway instead of the public address would cost more than all of that; the security group already lets nothing in. The account's monthly budget is $50, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
+Running all month costs about $82, paid from the account's credits: the VM about $62, the database about $14 with storage, the VM's disk $2.40, its public IPv4 address $3.65 and the password secret $0.40. A NAT gateway instead of the public address would add about $33; the security group already lets nothing in. The account's monthly budget is $50, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
 
