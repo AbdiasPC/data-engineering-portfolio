@@ -34,12 +34,12 @@ flowchart LR
 ```
 
 [![Sales dashboard](scenarios/01-retail-ecommerce/bi/screenshots/sales.png)](scenarios/01-retail-ecommerce/bi/)
-<sub>The sales dashboard in Superset, captured partway through the replay. [All five dashboards](scenarios/01-retail-ecommerce/bi/).</sub>
+<sub>The sales dashboard in Superset, answered by Athena after the full replay. [All five dashboards](scenarios/01-retail-ecommerce/bi/).</sub>
 
 | Result | Evidence |
 |---|---|
-| **Same numbers locally and on AWS** | GMV R$12,736,812.37, net revenue R$14,739,178.68, 92,909 orders, 92.2% delivered on time: identical in the local lake, the S3 lake and the dashboards on Athena ([comparison](scenarios/01-retail-ecommerce/README.md#results-the-cloud-gives-the-same-numbers)) |
-| **Tested data** | dbt builds 26 models and 2 seeds and runs 93 tests on the full dataset. All pass, with one known warning: 139 Olist orders whose milestones are out of order |
+| **Same numbers locally and on AWS** | GMV R$13,589,952.66, net revenue R$15,733,597.87, 99,402 orders, 92.0% delivered on time, 93,713 sessions: identical in the local lake, the S3 lake and the dashboards on Athena ([comparison](scenarios/01-retail-ecommerce/README.md#results-the-cloud-gives-the-same-numbers)) |
+| **Tested data** | dbt builds 26 models and 2 seeds and runs 93 tests on the full dataset. All pass, with one known warning: 189 Olist orders whose milestones are out of order |
 | **Tested code** | 231 Python tests, including extraction against a real Postgres, run in CI on every pull request. Airflow, Superset and Terraform each have their own end-to-end CI job |
 | **Dashboards that answer** | 5 Superset dashboards; all 33 charts return data through Athena |
 | **Real AWS cost** | **$0.02** from December 6 to 10, 2026 (AWS's own estimate), under a $5 budget and a 1 GB scan limit per Athena query |

@@ -287,19 +287,19 @@ The local build proved the pipeline and the numbers. This window answers a diffe
 
 ### Results: the cloud gives the same numbers
 
-Every step was run on the real account and compared with the local build of the same data:
+Every step was run on the real account and compared with the local build of the same data, after the full 90-day replay (checked again on December 11, 2026):
 
-| Measure | Local lake (DuckDB) | Lake on S3 + DynamoDB (DuckDB) | Dashboards on Athena |
+| Measure | Local lake (DuckDB) | Lake on S3 + DynamoDB (DuckDB) | Athena |
 |---|---|---|---|
-| GMV (R$) | 12,736,812.37 | 12,736,812.37 | 12,736,812.37 |
-| Net revenue (R$) | 14,739,178.68 | 14,739,178.68 | 14,739,178.68 |
-| Orders | 92,909 | 92,909 | 92,909 |
-| On-time share | 0.9218 | 0.9218 | 0.92178 |
-| Sessions | 61,908 | 61,908 | 61,908 |
+| GMV (R$) | 13,589,952.66 | 13,589,952.66 | 13,589,952.66 |
+| Net revenue (R$) | 15,733,597.87 | 15,733,597.87 | 15,733,597.87 |
+| Orders | 99,402 | 99,402 | 99,402 |
+| On-time share | 0.9196 | 0.9196 | 0.9196 |
+| Sessions | 93,713 | 93,713 | 93,713 |
 
-The middle column is the warehouse rebuilt from the S3 lake; the last is Superset's charts answered by Athena from the published gold files.
+The middle column is the warehouse rebuilt from the S3 lake; the last is the same totals computed by Athena from the published gold files (`make athena-check`).
 
-- The dbt build on the S3 lake built 26 models and 2 seeds and ran 93 tests: all passed, with one known warning (139 Olist orders whose milestones are out of order).
+- The dbt build on the S3 lake built 26 models and 2 seeds and ran 93 tests: all passed, with one known warning (189 Olist orders whose milestones are out of order).
 - All 33 dashboard charts returned data through Athena (`make bi-check`).
 - A query by region in the Athena console ran in about 0.6 seconds and scanned about 120 KB, because Athena reads only the Parquet columns a query needs.
 
