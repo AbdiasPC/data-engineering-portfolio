@@ -500,7 +500,13 @@ def to_summarize(lake: ObjectStore, days: int, execution_id: str | None = None,
 def read_steps(lake: ObjectStore, keys: list[str]) -> pl.DataFrame:
     with ThreadPoolExecutor(max_workers=16) as pool:  # small files: round-trip bound
         frames = [pl.read_parquet(io.BytesIO(body)) for body in pool.map(lake.get, keys)]
-    return pl.concat(frames, how="diagonal_relaxed") if frames else steps_frame([])
+    if not frames:
+        return steps_frame([])
+    steps = pl.concat(frames, how="diagonal_relaxed")
+    if "project" not in steps.columns:
+        steps = steps.with_columns(project=pl.lit(None, pl.String))
+    # steps recorded before the project column existed are all this project's
+    return steps.with_columns(pl.col("project").fill_null(PROJECT))
 
 
 def summarize(steps: pl.DataFrame) -> pl.DataFrame:

@@ -250,6 +250,7 @@ The hops recorded, written as layer.schema.table:
 - **Failures fail the run:** in Airflow, the `monitor` task runs after everything, even a failure, and fails if any table failed. A task killed before it could record anything still fails the run, through `fail_if_a_task_failed`.
 - **Monitoring never breaks the data:** if writing a record fails, the step warns and carries on.
 - **Monitoring has its own database:** analysts browsing `retail_lake` see business data only, access can be granted per database, and the data quality and cost tables will join these in `data_ops`.
+- **History before `project` existed:** step files recorded earlier have no `project` column. Summarizing reads them as this project's, so `python -m retail.ops summarize --all --days 90 --lake … --ops-database data_ops` rewrites the older executions with `project = 'retail'`. Those old step files aren't rewritten, so in `retail_step_details` their `project` is NULL.
 - **dbt tests aren't steps.** They go to their own data quality table, next.
 
 ```sql

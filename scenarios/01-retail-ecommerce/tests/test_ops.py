@@ -275,6 +275,27 @@ def test_every_row_names_its_project():
     assert out["project"].to_list() == ["retail"]
 
 
+def test_steps_recorded_before_the_project_column_still_name_their_project(lake):
+    """Step files written before ``project`` existed lack the column; their
+    executions are summarized as this project's, not with an empty project."""
+    for execution in ("before", "after"):
+        recorder = ops.Recorder(lake, "extract", ops.Context(execution, "make", "retail", 1))
+        recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
+        recorder.flush()
+    (old,) = ops.step_keys(lake, execution_id="before")
+    lake.put(old, _parquet(pl.read_parquet(io.BytesIO(lake.get(old))).drop("project")))
+
+    assert ops.read_steps(lake, [old])["project"].to_list() == ["retail"]
+    out = ops.summarize(steps_of(lake))
+    assert out.sort("execution_id")["project"].to_list() == ["retail", "retail"]
+
+
+def _parquet(df: pl.DataFrame) -> bytes:
+    buffer = io.BytesIO()
+    df.write_parquet(buffer)
+    return buffer.getvalue()
+
+
 def test_the_step_schema_round_trips_through_parquet(lake):
     recorder = ops.Recorder(lake, "extract", CTX)
     recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success"))
