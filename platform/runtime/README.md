@@ -40,11 +40,24 @@ Sign in first with `make aws-login` (and `make tools` once, for the Session Mana
 | `make vm-shell` | A shell on the VM (as `ssm-user`; the repository is in `/srv/portfolio`). |
 | `make project-status` / `project-pause` / `project-resume` | See, stop or start the VM and the database. Everything restarts by itself on resume. Pausing silences the alarm below; resuming turns it back on. |
 | `make alerts-subscribe EMAIL=…` | Sends the alerts to an address, after you click the confirmation link AWS emails. The address isn't stored in the repository. |
+| `make alerts-unsubscribe EMAIL=…` | Stops sending the alerts to an address. |
 | `make alerts-status` | The alarm's state and the confirmed addresses. |
+| `make vm-replay-restart` | Starts the replay over from day 1, after you type "yes". See below. |
 
 You get an email when a run fails (from its `fail_if_a_task_failed` task), and when no run has succeeded for 3 hours (CloudWatch alarm `retail-pipeline-quiet`, fed by each good run's `heartbeat` task), which covers a stuck scheduler, Airflow down or the VM stopped. The alarm emails again when runs are back.
 
 The DAG runs every hour. Each run moves the simulation one day forward; once the replay window is over, runs are skipped (see [the DAG](../airflow/)).
+
+### Starting the replay over
+
+A finished replay leaves the dashboards frozen on its last day. `make vm-replay-restart` starts a new 90-day window ending this week, rebuilt from nothing rather than patched, so what the dashboards show always comes from one run of the pipeline:
+
+1. pauses the DAG and waits for a running run to finish;
+2. deletes the lake in S3 except `ops/` (the run history in `data_ops` stays), every table's watermark in `etl_control`, the Glue tables of `retail_lake` (old dates' partitions would point at nothing; publishing creates them again), and the VM's warehouse and replay ledger;
+3. drops the store's `shop` schema on RDS and loads Olist's history again (`retail.backfill`);
+4. unpauses the DAG. The next hourly run is day 1, and gold is back in the dashboards after it.
+
+It checks for the Olist files and the store's address before deleting anything, and running it again is safe. The S3 bucket keeps deleted objects' old versions for 30 days. The same thing on a laptop or in CI is `make runtime-replay-restart CONFIRM=yes`.
 
 ## The stack
 

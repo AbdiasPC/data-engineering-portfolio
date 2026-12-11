@@ -67,10 +67,10 @@ AWS_STATE_BUCKET ?=
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: vm-shell vm-airflow-ui vm-superset project-status project-pause project-resume
-.PHONY: vm-run vm-deploy vm-logins alerts-subscribe alerts-status
+.PHONY: vm-run vm-deploy vm-logins vm-replay-restart alerts-subscribe alerts-unsubscribe alerts-status
 .PHONY: bi-check
 .PHONY: tools test-dags platform-check runtime-env runtime-up runtime-bi runtime-down runtime-ps runtime-logins
-.PHONY: airflow-trigger airflow-wait airflow-task
+.PHONY: airflow-trigger airflow-wait airflow-task runtime-replay-restart
 
 # terraform, the AWS CLI and its Session Manager plugin are downloaded into the
 # repository by `make tools`, at these versions, and every target uses those copies
@@ -344,6 +344,16 @@ alerts-subscribe: ## Email the alerts to EMAIL=you@example.com (then confirm the
 		--notification-endpoint "$(EMAIL)" --output text --query SubscriptionArn >/dev/null && \
 	echo "Check $(EMAIL) for the email from AWS Notifications and click Confirm subscription."
 
+alerts-unsubscribe: ## Stop emailing the alerts to EMAIL=you@example.com
+	@test -n "$(EMAIL)" || { echo "Usage: make alerts-unsubscribe EMAIL=you@example.com"; exit 1; }
+	@arn=$$($(AWS_ME) sns list-subscriptions-by-topic --topic-arn "$(ALERTS_TOPIC)" --output text \
+		--query "Subscriptions[?Endpoint=='$(EMAIL)'].SubscriptionArn | [0]"); \
+	case "$$arn" in \
+		arn:*) $(AWS_ME) sns unsubscribe --subscription-arn "$$arn" && echo "$(EMAIL) unsubscribed." ;; \
+		PendingConfirmation) echo "$(EMAIL) never confirmed: AWS drops the request after 3 days." ;; \
+		*) echo "$(EMAIL) isn't subscribed."; exit 1 ;; \
+	esac
+
 alerts-status: ## Show the alarm's state and who the alerts go to
 	@$(AWS_ME) cloudwatch describe-alarms --alarm-names $(ALERTS_ALARM) --output text \
 		--query 'MetricAlarms[0].[StateValue,ActionsEnabled,StateReason]'
@@ -446,6 +456,21 @@ airflow-task: ## Run one task of retail_daily on its own, e.g. TASK=build_wareho
 	@test -n "$(TASK)" || { echo "Which task? make airflow-task TASK=build_warehouse"; exit 1; }
 	$(AIRFLOW_EXEC) tasks test retail_daily $(TASK)
 
+# Pauses the DAG and waits out a running run, so nothing writes while the
+# lake and the store are reset (retail/restart.py); unpauses it when done, or
+# when it fails (running it again is safe)
+RESTART_WARNING := This deletes the lake (all but ops/, the run history), the watermarks, \
+the lake's Glue tables, the warehouse and the replay ledger, and reloads the store from Olist.
+runtime-replay-restart: ## Start the replay over from day 1 (deletes what the pipeline built; CONFIRM=yes)
+	@test "$(CONFIRM)" = yes || { echo "$(RESTART_WARNING) Run again with CONFIRM=yes."; exit 1; }
+	@$(AIRFLOW_EXEC) dags pause retail_daily >/dev/null && echo "retail_daily paused."
+	@while $(AIRFLOW_EXEC) dags list-runs retail_daily -o plain 2>/dev/null | \
+		awk '$$1 == "retail_daily" && ($$3 == "running" || $$3 == "queued") { found = 1 } END { exit !found }'; do \
+		echo "Waiting for the current run to finish..."; sleep 15; \
+	done
+	@$(PIPELINE_RUN) -m retail.restart --replay-days $(REPLAY_DAYS) --seed $(SEED); status=$$?; \
+	$(AIRFLOW_EXEC) dags unpause retail_daily >/dev/null && echo "retail_daily unpaused."; exit $$status
+
 bi-check: ## Run every dashboard chart through Superset and report its result
 	$(COMPOSE) exec -T superset python /app/bi-tools/check_dashboards.py $(BI_CHECK_ARGS)
 
@@ -466,6 +491,11 @@ vm-run: ## Run CMD in the repository on the VM, e.g. make vm-run CMD='make runti
 vm-deploy: ## Check out VM_REF (default main) on the VM and (re)start Airflow and Superset there
 	@$(MAKE) --no-print-directory vm-run CMD='git fetch --quiet origin && git checkout --quiet --detach origin/$(VM_REF) \
 		&& make runtime-up RUNTIME_MODE=aws && { make runtime-bi RUNTIME_MODE=aws || echo "Superset starts after the first run"; }'
+
+vm-replay-restart: ## Start the replay on AWS over from day 1 (asks for "yes"; see runtime-replay-restart)
+	@echo "$(RESTART_WARNING)"; echo "On AWS: the S3 lake, the etl_control table and the RDS store."
+	@read -p "Start the replay over? Only 'yes' will be accepted: " answer; [ "$$answer" = yes ] || { echo "Cancelled."; exit 1; }
+	@$(MAKE) --no-print-directory vm-run CMD='make runtime-replay-restart RUNTIME_MODE=aws CONFIRM=yes'
 
 vm-logins: ## Show the admin logins for Airflow and Superset on the VM
 	@$(MAKE) --no-print-directory vm-run CMD='make runtime-logins'
