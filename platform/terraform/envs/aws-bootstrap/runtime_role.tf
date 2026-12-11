@@ -80,6 +80,25 @@ data "aws_iam_policy_document" "runtime" {
     actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
     resources = [local.rds_secrets]
   }
+  statement {
+    # retail.alerts: a failed run emails through the topic (envs/aws, module
+    # retail_alerts) ...
+    sid       = "Alert"
+    actions   = ["sns:Publish"]
+    resources = [local.alerts_topic]
+  }
+  statement {
+    # ... and each good run adds to the heartbeat metric the alarm watches.
+    # PutMetricData takes no resource; the condition keeps it to one namespace.
+    sid       = "Heartbeat"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = ["Retail"]
+    }
+  }
 }
 
 resource "aws_iam_role" "runtime" {

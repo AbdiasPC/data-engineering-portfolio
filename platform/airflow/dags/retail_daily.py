@@ -25,9 +25,13 @@ that day through every layer of the lake (raw, bronze, silver, gold):
 * ``monitor`` runs whatever happened before it: it rolls the steps every task
   recorded (``retail.ops``) up into the run's rows in ``retail_executions``
   (in ``data_ops``, the Glue database shared by every project's monitoring),
-  and fails if any table failed. ``fail_if_a_task_failed`` makes the run fail
-  when a task failed without getting to record it (killed, out of memory):
-  Airflow judges a run by its last tasks, and ``monitor`` alone could succeed.
+  and fails if any table failed. ``fail_if_a_task_failed`` sends an alert and
+  makes the run fail when any task failed, including one that failed without
+  getting to record it (killed, out of memory): Airflow judges a run by its
+  last tasks, and ``monitor`` alone could succeed.
+* ``heartbeat`` counts a run that finished with no failed task (``retail.alerts``).
+  On AWS, an alarm emails when no run has counted for three hours: a stuck
+  scheduler or a stopped VM sends nothing, so silence is the signal.
 
 Every step is safe to retry: a replay day is applied once, all or nothing;
 web event files are rewritten byte for byte; the extraction commits its
@@ -169,11 +173,23 @@ with DAG(
         trigger_rule=TriggerRule.ALL_DONE,  # after a failure too: that's when it matters
     )
 
+    # On AWS the alerts go to an SNS topic and a CloudWatch metric (write-env.sh
+    # sets RETAIL_ALERTS_TOPIC_ARN and RETAIL_METRICS_NAMESPACE); elsewhere
+    # retail.alerts only prints what it would have sent.
     fail_if_a_task_failed = BashOperator(
         task_id="fail_if_a_task_failed",
-        bash_command="echo 'a task failed: see its log and the executions table'; exit 1",
+        bash_command=(
+            f'{BIN}/python -m retail.alerts failed --run-id "$AIRFLOW_CTX_DAG_RUN_ID"; '
+            "echo 'a task failed: see its log and the executions table'; exit 1"
+        ),
         trigger_rule=TriggerRule.ONE_FAILED,  # skipped when nothing failed
         retries=0,
+    )
+
+    heartbeat = BashOperator(
+        task_id="heartbeat",
+        bash_command=f"{BIN}/python -m retail.alerts heartbeat",
+        trigger_rule=TriggerRule.NONE_FAILED,  # a skipped run (replay over) still counts
     )
 
     pipeline = [replay_day, wait_for_lag, extract_store, compact_clickstream, load_bronze,
@@ -182,4 +198,5 @@ with DAG(
     extract_store >> load_bronze
     [load_bronze, compact_clickstream] >> build_warehouse >> publish_silver_gold
     pipeline >> monitor
-    pipeline >> fail_if_a_task_failed
+    [*pipeline, monitor] >> fail_if_a_task_failed
+    [*pipeline, monitor] >> heartbeat

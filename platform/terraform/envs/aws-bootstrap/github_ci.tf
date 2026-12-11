@@ -54,6 +54,8 @@ locals {
   glue_database  = "arn:aws:glue:${var.region}:${local.account}:database/retail_lake"
   ops_database   = "arn:aws:glue:${var.region}:${local.account}:database/data_ops"
   workgroup      = "arn:aws:athena:${var.region}:${local.account}:workgroup/retail"
+  alerts_topic   = "arn:aws:sns:${var.region}:${local.account}:retail-alerts"
+  quiet_alarm    = "arn:aws:cloudwatch:${var.region}:${local.account}:alarm:retail-pipeline-quiet"
 
   # The runtime (module retail_runtime): its database, subnet group and final
   # snapshot share the retail-runtime-store name; RDS uses the default
@@ -189,6 +191,11 @@ data "aws_iam_policy_document" "read" {
     resources = ["*"]
   }
   statement {
+    sid       = "ReadAlerts"
+    actions   = ["sns:GetTopicAttributes", "sns:ListTagsForResource", "sns:GetDataProtectionPolicy", "cloudwatch:DescribeAlarms", "cloudwatch:ListTagsForResource"]
+    resources = [local.alerts_topic, local.quiet_alarm]
+  }
+  statement {
     sid       = "ReadImage"
     actions   = ["ssm:GetParameter", "ssm:GetParameters"]
     resources = [local.ami_parameter]
@@ -253,6 +260,11 @@ data "aws_iam_policy_document" "write" {
       variable = "iam:PassedToService"
       values   = ["ec2.amazonaws.com"]
     }
+  }
+  statement {
+    sid       = "ManageAlerts"
+    actions   = ["sns:CreateTopic", "sns:DeleteTopic", "sns:SetTopicAttributes", "sns:TagResource", "sns:UntagResource", "cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:TagResource", "cloudwatch:UntagResource"]
+    resources = [local.alerts_topic, local.quiet_alarm]
   }
   statement {
     sid       = "ManageStore"

@@ -38,7 +38,8 @@ def test_the_pipeline_runs_in_order(dag):
         "build_warehouse": {"load_bronze", "compact_clickstream"},
         "publish_silver_gold": {"build_warehouse"},
         "monitor": PIPELINE,
-        "fail_if_a_task_failed": PIPELINE,
+        "fail_if_a_task_failed": PIPELINE | {"monitor"},
+        "heartbeat": PIPELINE | {"monitor"},
     }
 
 
@@ -90,7 +91,21 @@ def test_a_failed_task_fails_the_run_even_when_the_monitor_succeeds(dag):
     watcher = dag.get_task("fail_if_a_task_failed")
     assert watcher.trigger_rule == "one_failed" and watcher.retries == 0
     leaves = {t.task_id for t in dag.tasks if not t.downstream_task_ids}
-    assert leaves == {"monitor", "fail_if_a_task_failed"}
+    assert leaves == {"fail_if_a_task_failed", "heartbeat"}
+
+
+def test_a_failed_run_sends_an_alert_before_failing(dag):
+    command = dag.get_task("fail_if_a_task_failed").bash_command
+    alert, rest = command.split("; ", 1)
+    assert alert.endswith('retail.alerts failed --run-id "$AIRFLOW_CTX_DAG_RUN_ID"')
+    assert rest.endswith("exit 1")  # the run fails even if the alert couldn't be sent
+
+
+def test_only_a_run_with_no_failure_counts_as_a_heartbeat(dag):
+    beat = dag.get_task("heartbeat")
+    assert beat.trigger_rule == "none_failed"  # a finished replay's skipped run counts
+    assert beat.upstream_task_ids == PIPELINE | {"monitor"}
+    assert "retail.alerts heartbeat" in beat.bash_command
 
 
 def test_dbt_is_recorded_whether_the_build_passed_or_not(dag):
@@ -118,6 +133,8 @@ def test_the_runtime_sets_what_the_dag_reads():
     ):  # fmt: skip
         assert name in env and name in dag_source, name
     assert "RETAIL_DATABASE_HOST" in env  # read by retail.awscreds database-url
+    # read by retail.alerts, in the heartbeat and failure tasks
+    assert {"RETAIL_ALERTS_TOPIC_ARN", "RETAIL_METRICS_NAMESPACE"} <= set(env)
     assert env["AIRFLOW__CORE__EXECUTOR"] == "LocalExecutor"
     # the data folder is mounted where the DAG looks for it
     assert f"../../data:{env['RETAIL_DATA_DIR']}" in scheduler["volumes"]

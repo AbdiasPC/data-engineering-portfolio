@@ -52,6 +52,8 @@ case "$mode" in
       "RETAIL_DATABASE_SECRET_ARN=$secret_arn"
       "RETAIL_LAKE_URL=s3://retail-lake-$account-$region"
       "RETAIL_STATE_URL=dynamodb://etl_control"
+      "RETAIL_ALERTS_TOPIC_ARN=arn:aws:sns:$region:$account:retail-alerts"
+      "RETAIL_METRICS_NAMESPACE=Retail"
     )
     ;;
   *)
