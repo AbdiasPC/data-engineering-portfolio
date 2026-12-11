@@ -16,15 +16,20 @@ REPO = AIRFLOW_DIR.parents[1]
 TABLES_TOML = REPO / "scenarios/01-retail-ecommerce/src/retail/config/tables.toml"
 PIPELINE = {
     "replay_day", "wait_for_lag", "extract_store", "compact_clickstream",
-    "load_bronze", "build_warehouse", "publish_silver_gold",
+    "load_bronze", "build_warehouse", "check_quality", "publish_silver_gold",
 }  # fmt: skip
 
 
 @pytest.fixture(scope="module")
-def dag():
+def bag():
     bag = DagBag(dag_folder=str(AIRFLOW_DIR / "dags"), include_examples=False)
     assert bag.import_errors == {}
-    return bag.dags["retail_daily"]  # parsed in memory: no Airflow database needed
+    return bag  # parsed in memory: no Airflow database needed
+
+
+@pytest.fixture(scope="module")
+def dag(bag):
+    return bag.dags["retail_daily"]
 
 
 def test_the_pipeline_runs_in_order(dag):
@@ -36,7 +41,8 @@ def test_the_pipeline_runs_in_order(dag):
         "compact_clickstream": {"wait_for_lag"},
         "load_bronze": {"extract_store"},
         "build_warehouse": {"load_bronze", "compact_clickstream"},
-        "publish_silver_gold": {"build_warehouse"},
+        "check_quality": {"build_warehouse"},
+        "publish_silver_gold": {"check_quality"},
         "monitor": PIPELINE,
         "fail_if_a_task_failed": PIPELINE | {"monitor"},
         "heartbeat": PIPELINE | {"monitor"},
@@ -45,7 +51,9 @@ def test_the_pipeline_runs_in_order(dag):
 
 def test_gold_is_published_only_from_the_tested_warehouse(dag):
     publish = dag.get_task("publish_silver_gold")
-    assert publish.upstream_task_ids == {"build_warehouse"}  # after every dbt test
+    # after every dbt test, then the freshness and reconciliation checks
+    assert publish.upstream_task_ids == {"check_quality"}
+    assert dag.get_task("check_quality").upstream_task_ids == {"build_warehouse"}
     assert "retail.publish" in publish.bash_command
     assert "--catalog-database" not in publish.bash_command  # folder lake: no Glue
 
@@ -117,6 +125,22 @@ def test_dbt_is_recorded_whether_the_build_passed_or_not(dag):
         "--exit-code $status; exit $status"
     )
     assert dag.get_task("build_warehouse").env["DBT_TARGET_PATH"] == "/tmp/dbt/target"
+
+
+def test_quality_is_checked_against_the_truth_ledger(dag):
+    command = dag.get_task("check_quality").bash_command
+    assert "retail.quality" in command
+    assert "--ledger-dir /opt/retail/data/ledger" in command
+    assert "--warehouse /opt/retail/data/warehouse/retail.duckdb" in command
+
+
+def test_costs_are_collected_once_a_day(bag):
+    costs = bag.dags["retail_costs"]
+    assert [t.task_id for t in costs.tasks] == ["collect_costs"]
+    assert costs.catchup is False
+    command = costs.get_task("collect_costs").bash_command
+    assert "retail.costs" in command and "--days 3" in command
+    assert "--ops-database" not in command  # folder lake: nothing to collect, no Glue
 
 
 COMPOSE = REPO / "platform/runtime/compose.yaml"

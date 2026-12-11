@@ -3,7 +3,7 @@
 Airflow 3 runs the retail pipeline on a schedule, on the AWS runtime VM ([`../runtime`](../runtime/)). Each DAG run is **one simulated day**, carried end to end:
 
 ```
-replay_day ─▶ wait_for_lag ─┬─▶ extract_store ─▶ load_bronze ─┬─▶ build_warehouse ─▶ publish_silver_gold
+replay_day ─▶ wait_for_lag ─┬─▶ extract_store ─▶ load_bronze ─┬─▶ build_warehouse ─▶ check_quality ─▶ publish_silver_gold
                             └─▶ compact_clickstream ──────────┘
                                                           (after all of them) ─▶ monitor
                                                                                ─▶ fail_if_a_task_failed
@@ -17,13 +17,16 @@ replay_day ─▶ wait_for_lag ─┬─▶ extract_store ─▶ load_bronze ─
 | `extract_store` | Lands store changes since the last watermark in raw, as untouched JSON Lines. |
 | `load_bronze` | Types each landed run into bronze Parquet. |
 | `compact_clickstream` | Turns raw web events into bronze Parquet, in parallel with the store's branch. |
-| `build_warehouse` | `dbt build`: silver and gold, with all their tests. A failed test fails the run. |
-| `publish_silver_gold` | Copies silver and gold to the lake as Parquet and, on S3, updates the Glue tables Athena reads. Runs only after every test has passed. |
+| `build_warehouse` | `dbt build`: silver and gold, with all their tests. A failed test fails the run. Each test's result is recorded in `retail_test_results`. |
+| `check_quality` | Checks gold is fresh (each table reaches the last day the ledger has orders, sales or web sessions on) and reconciles with the truth ledger: orders, GMV and payments. Records each check in `retail_test_results` and fails, before anything is published, if an error-level one fails. |
+| `publish_silver_gold` | Copies silver and gold to the lake as Parquet and, on S3, updates the Glue tables Athena reads. Runs only after every test and check has passed. |
 | `monitor` | Runs after every other task, even when one failed: rolls the steps they recorded up into the run's rows in `retail_executions`, in the shared `data_ops` database (see the [scenario README](../../scenarios/01-retail-ecommerce/README.md#data-operations-monitor)), and fails if any table failed. |
 | `fail_if_a_task_failed` | Runs only if a task failed: emails an alert (SNS topic `retail-alerts`) and fails the run. Airflow judges a run by its last tasks, so without it a task killed before it recorded anything could leave the run green. |
 | `heartbeat` | Runs only if no task failed (skipped days count): adds 1 to the CloudWatch metric `Retail/SuccessfulRuns`. An alarm emails when it stays at zero for 3 hours, which is how a stuck scheduler or a stopped VM shows up. |
 
 Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its raw manifest; bronze loads each landed run once; dbt rebuilds from bronze; publishing overwrites each table's single file. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.
+
+A second DAG, **`retail_costs`**, runs once a day at 06:30 UTC: one task, `collect_costs`, writes the last three days of the AWS bill (Cost Explorer, by service) and of Athena's queries to `retail_costs` in `data_ops`. Off AWS it has nothing to collect and succeeds.
 
 ## Run it
 
@@ -51,7 +54,7 @@ After changing the DAG or the pipeline, merge to `main` and run `make vm-deploy`
 
 ## Checks
 
-- `make test-dags` checks the DAG in its own virtualenv: task order, the skip on a finished replay, the wait covering the extraction lag, no database password in any command, the store password read at task start on AWS, and that `compose.yaml` sets what the DAG reads and listens on 127.0.0.1 only.
+- `make test-dags` checks the DAGs in their own virtualenv: task order, the quality gate before publishing, the costs DAG's schedule, the skip on a finished replay, the wait covering the extraction lag, no database password in any command, the store password read at task start on AWS, and that `compose.yaml` sets what the DAG reads and listens on 127.0.0.1 only.
 - CI runs the whole runtime on GitHub's runners (`.github/workflows/runtime.yml`) with the same `make` targets: one simulated day on test data, then checks on the warehouse and the monitoring.
 
 ## Troubleshooting

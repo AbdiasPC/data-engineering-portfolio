@@ -4,7 +4,7 @@ and gold with dbt, then check both against the store and the truth ledger."""
 import json
 import os
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -400,9 +400,15 @@ def test_the_bi_snapshot_holds_every_gold_table(built, bi_snapshot):
     path, counts = bi_snapshot
     gold = dict(rows(con, "SELECT table_name, estimated_size FROM duckdb_tables() "
                           "WHERE schema_name = 'gold'"))  # fmt: skip
-    assert set(counts) == set(gold)
-    for table, count in counts.items():
+    in_gold = {t: n for t, n in counts.items() if not t.startswith("data_ops.")}
+    assert set(in_gold) == set(gold)
+    for table, count in in_gold.items():
         assert count == rows(con, f"SELECT count(*) FROM gold.{table}")[0][0], table
+    # and the monitoring tables, empty without a lake to copy them from
+    assert {t: n for t, n in counts.items() if t not in in_gold} == {
+        "data_ops.retail_step_details": 0, "data_ops.retail_executions": 0,
+        "data_ops.retail_test_results": 0, "data_ops.retail_costs": 0,
+    }  # fmt: skip
     assert not path.with_suffix(".tmp").exists()  # written aside, then renamed into place
 
 
@@ -417,10 +423,10 @@ def test_every_measure_runs_and_the_headline_numbers_match_gold(built, bi_snapsh
     with duckdb.connect(str(bi_snapshot[0]), read_only=True) as con:
         value = {}
         for name, measure in spec.measures.items():
-            table = spec.datasets[measure["dataset"]]["table"]
-            value[name] = con.execute(f"SELECT {measure['superset']} FROM gold.{table}").fetchone()[
-                0
-            ]
+            dataset = spec.datasets[measure["dataset"]]
+            schema = "data_ops" if dataset.get("schema") == "ops" else "gold"
+            query = f"SELECT {measure['superset']} FROM {schema}.{dataset['table']}"
+            value[name] = con.execute(query).fetchone()[0]
         on_time = rows(
             con,
             "SELECT avg(CASE WHEN is_late THEN 0.0 ELSE 1.0 END) "
@@ -448,7 +454,7 @@ def test_the_superset_bundle_is_complete_and_consistent(bi_snapshot):
     charts = {f["uuid"]: f for p, f in files.items() if "/charts/" in p}
     dashboards = [f for p, f in files.items() if "/dashboards/" in p]
     assert files["retail_bi/metadata.yaml"]["type"] == "assets"  # imported with overwrite
-    assert len(datasets) == 4 and len(charts) == len(spec.charts) and len(dashboards) == 5
+    assert len(datasets) == 7 and len(charts) == len(spec.charts) and len(dashboards) == 6
     for chart in charts.values():
         dataset = datasets[chart["dataset_uuid"]]
         metrics = {m["metric_name"] for m in dataset["metrics"]}
@@ -508,3 +514,44 @@ def test_dbt_steps_come_from_the_real_run_results(built):
         "silver_clickstream_events"].inputs  # fmt: skip
     assert ("silver", "silver", "silver_orders") in by_name["fact_order_fulfillment"].inputs
     assert all(s.started_at and s.ended_at for s in steps)
+
+
+@pytest.mark.postgres
+def test_gold_reconciles_with_the_ledger_on_every_replayed_day(built):
+    """The quality gate's ledger reconciliation passes on a correct build, day after day."""
+    from retail import quality
+
+    con, store, ledger = built
+    assert quality.latest_day(ledger.root) == max(ledger.days("retail"))
+    # the test soft-deleted one order behind the simulator's back: gold rightly drops it
+    deleted = next(d for d in ledger.days("retail") for o in ledger.truth("retail", d, "orders")
+                   if o["order_id"] == store["deleted_order"])  # fmt: skip
+    days = [d for d in ledger.days("retail") if d != deleted]
+    checks = [c for day in days for c in quality.reconciliation(con, ledger.root, day)]
+    on_deleted_day = {c.name: c.status for c in quality.reconciliation(con, ledger.root, deleted)}
+    assert on_deleted_day["reconcile_orders"] == "fail"  # and the check notices
+    assert {c.name for c in checks} == {"reconcile_orders", "reconcile_gmv", "reconcile_payments"}
+    assert [(c.checked_day, c.name, c.message) for c in checks if c.status != "pass"] == []
+    orders = sum(int(c.observed) for c in checks if c.name == "reconcile_orders")
+    gmv = sum(Decimal(c.observed) for c in checks if c.name == "reconcile_gmv")
+    assert orders > 0 and gmv > 0
+
+
+@pytest.mark.postgres
+def test_freshness_passes_when_gold_is_current_and_names_the_tables_that_lag(built):
+    from retail import quality
+
+    con, _, ledger = built
+    expected = quality.expected_days(ledger.root)
+    assert all(expected.values()), expected
+    current = quality.freshness(con, expected)
+    assert [(c.name, c.message) for c in current if c.status != "pass"] == []
+
+    # the ledger ran on three more days, with sales and visits; gold didn't
+    later = {source: day + timedelta(days=3) for source, day in expected.items()}
+    behind = quality.freshness(con, later)
+    errors = {f"freshness_{f.table}" for f in quality.FRESHNESS if f.severity == "error"}
+    warnings = {f"freshness_{f.table}" for f in quality.FRESHNESS if f.severity == "warn"}
+    assert {c.name for c in behind if c.status == "fail"} == errors
+    assert {c.name for c in behind if c.status == "warn"} == warnings
+    assert all("3 day(s) behind the ledger's last" in c.message for c in behind)

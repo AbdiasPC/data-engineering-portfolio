@@ -4,7 +4,9 @@ Two jobs:
 
 * ``snapshot`` copies the gold tables into their own DuckDB file. The BI tool
   reads that copy, so it never holds a lock on the warehouse that Airflow
-  rebuilds every hour, and dashboards don't change mid-session.
+  rebuilds every hour, and dashboards don't change mid-session. The monitoring
+  tables (``data_ops``) go into it too, from a folder lake, so the data
+  operations dashboard works off AWS as well.
 * ``bundle`` turns ``bi/measures.yml`` and ``bi/dashboards.yml`` into a
   Superset import bundle (database, datasets with their metrics, charts and
   dashboards). The same two files are the blueprint for QuickSight.
@@ -30,6 +32,9 @@ import yaml
 NAMESPACE = uuid.UUID("6f1f7a4e-3c2b-4d8e-9a5f-0b7c1d2e3f40")
 VERSION = "1.0.0"
 SCHEMA = "gold"
+# Datasets with `schema: ops` read the monitoring tables (retail.ops), which live
+# in their own database: data_ops in Glue, and a schema of that name in the snapshot
+OPS_SCHEMA = "data_ops"
 # The same dashboards can read the local snapshot (DuckDB) or the lake on AWS
 # (Athena): only the database connection and the schema change. Both keep the
 # same uuid, so switching re-points the existing charts instead of copying them.
@@ -49,7 +54,9 @@ def stable_uuid(kind: str, key: str) -> str:
 # --- Snapshot -------------------------------------------------------------------------
 
 
-def snapshot(warehouse: Path, out: Path, timeout: float = 120.0) -> dict[str, int]:
+def snapshot(
+    warehouse: Path, out: Path, timeout: float = 120.0, lake: str | None = None
+) -> dict[str, int]:
     """Copy every gold table from ``warehouse`` into ``out``; return row counts.
 
     The copy is written next to ``out`` and renamed into place, so a BI tool
@@ -89,9 +96,50 @@ def snapshot(warehouse: Path, out: Path, timeout: float = 120.0) -> dict[str, in
             )
             counts[table] = target.execute(f'SELECT count(*) FROM {SCHEMA}."{table}"').fetchone()[0]
         target.execute("DETACH warehouse")
+        counts |= copy_ops_tables(target, lake)
     finally:
         target.close()
     os.replace(tmp, out)
+    return counts
+
+
+def _sql_type(dtype) -> str:
+    from retail.catalog import glue_type
+
+    kind = glue_type(dtype)
+    return {"string": "VARCHAR", "timestamp": "TIMESTAMP"}.get(kind, kind.upper())
+
+
+def ops_columns(table: str) -> list[tuple[str, str]]:
+    """The columns of a monitoring table as SQL types, its run_date partition last."""
+    from retail import ops
+
+    for name, _, schema in ops.OPS_TABLES:
+        if name == table:
+            return [(c, _sql_type(t)) for c, t in schema.items()] + [("run_date", "VARCHAR")]
+    raise SpecError(f"{table} isn't a monitoring table (see retail.ops.OPS_TABLES)")
+
+
+def copy_ops_tables(con: duckdb.DuckDBPyConnection, lake: str | None) -> dict[str, int]:
+    """Create every monitoring table in OPS_SCHEMA, filled from a folder lake if given."""
+    from retail import ops
+
+    root = Path(lake.removeprefix("file://")) if lake and lake.startswith("file://") else None
+    con.execute(f"CREATE SCHEMA IF NOT EXISTS {OPS_SCHEMA}")
+    counts = {}
+    for name, prefix, _ in ops.OPS_TABLES:
+        columns = ", ".join(f'"{c}" {t}' for c, t in ops_columns(name))
+        con.execute(f"CREATE OR REPLACE TABLE {OPS_SCHEMA}.{name} ({columns})")
+        files = sorted(str(f) for f in (root / prefix).glob("run_date=*/*.parquet")) if root else []
+        if files:
+            con.execute(
+                f"INSERT INTO {OPS_SCHEMA}.{name} BY NAME SELECT * FROM read_parquet(?, "
+                "union_by_name = true, hive_partitioning = true, hive_types_autocast = false)",
+                [files],
+            )
+        counts[f"{OPS_SCHEMA}.{name}"] = con.execute(
+            f"SELECT count(*) FROM {OPS_SCHEMA}.{name}"
+        ).fetchone()[0]
     return counts
 
 
@@ -126,6 +174,9 @@ def chart_metrics(chart: dict[str, Any]) -> list[str]:
 def validate(spec: Spec) -> None:
     """Every reference must resolve: no typo reaches Superset (or QuickSight)."""
     problems = []
+    for name, dataset in spec.datasets.items():
+        if dataset.get("schema", "gold") not in ("gold", "ops"):
+            problems.append(f"dataset {name}: schema must be gold or ops")
     for name, measure in spec.measures.items():
         if measure["dataset"] not in spec.datasets:
             problems.append(f"measure {name}: unknown dataset {measure['dataset']}")
@@ -163,6 +214,10 @@ def validate(spec: Spec) -> None:
 
 
 # --- Superset bundle ------------------------------------------------------------------
+
+
+def is_ops(dataset: dict[str, Any]) -> bool:
+    return dataset.get("schema") == "ops"
 
 
 def table_columns(warehouse: Path, tables: list[str]) -> dict[str, list[tuple[str, str]]]:
@@ -479,15 +534,20 @@ def dashboard_asset(dashboard: dict[str, Any], spec: Spec) -> dict[str, Any]:
 
 
 def bundle_files(
-    spec: Spec, warehouse: Path, database_uri: str, schema: str = SCHEMA
-) -> dict[str, dict[str, Any]]:
+    spec: Spec, warehouse: Path, database_uri: str, schema: str = SCHEMA,
+    ops_schema: str = OPS_SCHEMA,
+) -> dict[str, dict[str, Any]]:  # fmt: skip
     """Every file of the import bundle, by path inside the zip.
 
-    Column types come from the snapshot; ``schema`` is where the tables are in
-    the database Superset opens (``gold`` in the snapshot, the Glue database on
-    Athena).
+    Gold column types come from the snapshot, monitoring ones from retail.ops.
+    ``schema`` is where the gold tables are in the database Superset opens
+    (``gold`` in the snapshot, the Glue database on Athena), ``ops_schema``
+    where the monitoring tables are (``data_ops`` in both).
     """
-    columns = table_columns(warehouse, [d["table"] for d in spec.datasets.values()])
+    columns = table_columns(
+        warehouse, [d["table"] for d in spec.datasets.values() if not is_ops(d)]
+    )
+    columns |= {d["table"]: ops_columns(d["table"]) for d in spec.datasets.values() if is_ops(d)}
     files: dict[str, dict[str, Any]] = {
         f"{BUNDLE_ROOT}/metadata.yaml": {
             "version": VERSION,
@@ -498,7 +558,7 @@ def bundle_files(
     }
     for key, dataset in spec.datasets.items():
         files[f"{BUNDLE_ROOT}/datasets/retail_gold/{dataset['table']}.yaml"] = dataset_asset(
-            key, spec, columns[dataset["table"]], schema
+            key, spec, columns[dataset["table"]], ops_schema if is_ops(dataset) else schema
         )
     for key, chart in spec.charts.items():
         files[f"{BUNDLE_ROOT}/charts/{key}.yaml"] = chart_asset(key, chart, spec)
@@ -528,24 +588,30 @@ def main(argv: list[str] | None = None) -> None:
     snap = commands.add_parser("snapshot", help="copy gold into a read-only BI file")
     snap.add_argument("--warehouse", type=Path, required=True)
     snap.add_argument("--out", type=Path, required=True)
+    snap.add_argument("--lake", default=os.environ.get("RETAIL_LAKE_URL"),
+                      help="folder lake to copy the monitoring tables from (file://)")  # fmt: skip
 
     bundle = commands.add_parser("bundle", help="build the Superset import bundle")
     bundle.add_argument("--bi-dir", type=Path, required=True)
     bundle.add_argument("--snapshot", type=Path, required=True, help="to read column types")
     bundle.add_argument("--database-uri", required=True, help="as Superset will open it")
     bundle.add_argument("--schema", default=SCHEMA, help="where the tables are in that database")
+    bundle.add_argument("--ops-schema", default=OPS_SCHEMA, help="where the monitoring tables are")
     bundle.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args(argv)
     if args.command == "snapshot":
-        counts = snapshot(args.warehouse, args.out)
-        print(f"Snapshot {args.out}: {len(counts)} gold tables")
-        for table in ("bi_orders", "bi_sales_daily", "bi_funnel_daily", "bi_customers"):
+        counts = snapshot(args.warehouse, args.out, lake=args.lake)
+        gold = [t for t in counts if not t.startswith(f"{OPS_SCHEMA}.")]
+        print(f"Snapshot {args.out}: {len(gold)} gold tables, {len(counts) - len(gold)} monitoring")
+        for table in ("bi_orders", "bi_sales_daily", "bi_funnel_daily", "bi_customers",
+                      *(f"{OPS_SCHEMA}.{name}" for name in ("retail_executions",
+                                                            "retail_test_results"))):  # fmt: skip
             if table in counts:
                 print(f"  {table:<18} {counts[table]:>10,} rows")
     else:
         spec = load_spec(args.bi_dir)
-        files = bundle_files(spec, args.snapshot, args.database_uri, args.schema)
+        files = bundle_files(spec, args.snapshot, args.database_uri, args.schema, args.ops_schema)
         write_bundle(files, args.out)
         print(
             f"Bundle {args.out}: {len(spec.datasets)} datasets, {len(spec.measures)} measures, "

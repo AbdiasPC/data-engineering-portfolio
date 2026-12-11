@@ -19,9 +19,9 @@ def spec() -> Spec:
 
 
 def test_the_shipped_spec_is_valid(spec):
-    assert len(spec.dashboards) == 5
+    assert len(spec.dashboards) == 6
     assert {d["key"] for d in spec.dashboards} == {
-        "sales", "delivery", "vouchers", "funnel", "customers",
+        "sales", "delivery", "vouchers", "funnel", "customers", "operations",
     }  # fmt: skip
 
 
@@ -109,7 +109,8 @@ def test_the_same_dashboards_can_read_gold_through_athena(tmp_path, spec):
     con = duckdb.connect(str(snapshot_path))
     con.execute("CREATE SCHEMA gold")
     for dataset in spec.datasets.values():  # the time column is all the bundle needs
-        con.execute(f"CREATE TABLE gold.{dataset['table']} ({dataset['time_column']} DATE)")
+        if dataset.get("schema") != "ops":  # monitoring columns come from retail.ops
+            con.execute(f"CREATE TABLE gold.{dataset['table']} ({dataset['time_column']} DATE)")
     con.close()
     uri = "awsathena+rest://@athena.us-east-2.amazonaws.com:443/retail_lake?work_group=retail"
     athena = bundle_files(spec, snapshot_path, uri, schema="retail_lake")
@@ -120,8 +121,43 @@ def test_the_same_dashboards_can_read_gold_through_athena(tmp_path, spec):
     assert db["sqlalchemy_uri"] == uri
     assert db["extra"]["engine_params"]["connect_args"] == {}
     assert db["uuid"] == duck["retail_bi/databases/retail_gold.yaml"]["uuid"]
-    datasets = [v for k, v in athena.items() if "/datasets/" in k]
-    assert datasets and all(d["schema"] == "retail_lake" for d in datasets)
+    datasets = {v["table_name"]: v for k, v in athena.items() if "/datasets/" in k}
+    ops = {"retail_executions", "retail_test_results", "retail_costs"}
+    assert all(d["schema"] == "data_ops" for n, d in datasets.items() if n in ops)
+    assert all(d["schema"] == "retail_lake" for n, d in datasets.items() if n not in ops)
+
+
+def test_monitoring_datasets_take_their_columns_from_the_ops_tables(spec):
+    from retail import ops
+    from retail.bi import ops_columns
+
+    for name, _, schema in ops.OPS_TABLES:
+        columns = dict(ops_columns(name))
+        assert list(columns)[:-1] == list(schema) and columns["run_date"] == "VARCHAR"
+    executions = dict(ops_columns("retail_executions"))
+    assert executions["started_at"] == "TIMESTAMP" and executions["rows_out"] == "BIGINT"
+    for key, dataset in spec.datasets.items():
+        if dataset.get("schema") == "ops":
+            assert dataset["time_column"] in dict(ops_columns(dataset["table"])), key
+
+
+def test_the_snapshot_holds_the_monitoring_tables_from_a_folder_lake(tmp_path):
+    import duckdb
+
+    from retail import ops
+    from retail.bi import copy_ops_tables
+    from retail.lake import LocalStore
+
+    lake = LocalStore(tmp_path / "lake")
+    ctx = ops.Context("run-1", "airflow", "retail_daily", 1)
+    check = ops.Check("freshness", "freshness_bi_orders", ("gold", "gold", "bi_orders"), "pass")
+    ops.write_checks(lake, "quality", [check], ctx)
+    con = duckdb.connect()
+    counts = copy_ops_tables(con, f"file://{tmp_path / 'lake'}")
+    assert counts["data_ops.retail_test_results"] == 1
+    assert counts["data_ops.retail_costs"] == 0  # empty, but there: the charts still run
+    row = con.execute("SELECT check_name, run_date FROM data_ops.retail_test_results").fetchone()
+    assert row[0] == "freshness_bi_orders" and len(row[1]) == 10
 
 
 def test_unknown_databases_are_refused():

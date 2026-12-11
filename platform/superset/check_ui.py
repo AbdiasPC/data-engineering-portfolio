@@ -22,6 +22,7 @@ DASHBOARDS = [
     "retail-vouchers",
     "retail-funnel",
     "retail-customers",
+    "retail-operations",
 ]
 CHART = ".dashboard-component-chart-holder"
 

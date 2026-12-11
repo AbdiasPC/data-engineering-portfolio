@@ -165,6 +165,57 @@ def test_dbt_records_models_and_seeds_with_their_inputs_but_not_tests():
     assert row["inputs"] == "retail_lake.bronze_orders"
 
 
+DBT_MANIFEST = {"nodes": {
+    "model.retail.silver_orders": {"name": "silver_orders", "schema": "silver"},
+    "test.retail.not_null_silver_orders_order_id": {
+        "name": "not_null_silver_orders_order_id", "column_name": "order_id",
+        "attached_node": "model.retail.silver_orders", "config": {"severity": "ERROR"},
+        "test_metadata": {"name": "not_null", "kwargs": {"column_name": "order_id"}}},
+    "test.retail.assert_order_milestones_in_order": {
+        "name": "assert_order_milestones_in_order", "config": {"severity": "warn"},
+        "depends_on": {"nodes": ["model.retail.silver_orders"]}},
+}, "sources": {}}  # fmt: skip
+DBT_RESULTS = {"results": [
+    {"unique_id": "model.retail.silver_orders", "status": "success", "timing": []},
+    {"unique_id": "test.retail.not_null_silver_orders_order_id", "status": "pass",
+     "failures": 0, "timing": []},
+    {"unique_id": "test.retail.assert_order_milestones_in_order", "status": "warn",
+     "failures": 189, "message": "Got 189 results, configured to warn if != 0", "timing": []},
+]}  # fmt: skip
+
+
+def test_every_dbt_test_becomes_a_data_quality_check():
+    checks = {c.name: c for c in ops.dbt_checks(DBT_RESULTS, DBT_MANIFEST)}
+    assert set(checks) == {"not_null_silver_orders_order_id", "assert_order_milestones_in_order"}
+    generic = checks["not_null_silver_orders_order_id"]
+    assert (generic.test_type, generic.column, generic.severity) == (
+        "not_null",
+        "order_id",
+        "error",
+    )
+    assert generic.target == ("silver", "silver", "silver_orders") and generic.status == "pass"
+    singular = checks["assert_order_milestones_in_order"]
+    assert (singular.test_type, singular.severity, singular.status) == ("singular", "warn", "warn")
+    assert singular.target == ("silver", "silver", "silver_orders")  # from what it reads
+    assert singular.failures == 189 and "configured to warn" in singular.message
+    assert not singular.failed  # a warning never fails the run
+
+
+def test_record_dbt_writes_its_tests_next_to_its_steps(lake, tmp_path):
+    import json
+
+    (tmp_path / "run_results.json").write_text(json.dumps(DBT_RESULTS))
+    (tmp_path / "manifest.json").write_text(json.dumps(DBT_MANIFEST))
+    ops.record_dbt(lake, tmp_path / "run_results.json", tmp_path / "manifest.json", None, 0, CTX)
+    assert set(steps_of(lake)["table_name"]) == {"silver_orders"}  # tests aren't steps
+    (key,) = lake.list(ops.CHECKS)
+    assert key.split("/")[-1].startswith("exec-1__dbt__a1__")
+    checks = pl.read_parquet(io.BytesIO(lake.get(key)))
+    assert checks.schema == pl.Schema(ops.CHECK_SCHEMA)
+    assert sorted(checks["status"]) == ["pass", "warn"]
+    assert set(checks["execution_id"]) == {"exec-1"}
+
+
 def test_dbt_failing_before_its_run_results_is_still_a_failure(lake, tmp_path):
     ops.record_dbt(lake, tmp_path / "missing.json", tmp_path / "manifest.json", None, 2, CTX)
     row = steps_of(lake).row(0, named=True)
@@ -240,11 +291,15 @@ def test_ops_tables_are_cataloged_with_one_partition_per_day():
         recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
         recorder.flush()
         ops.write_executions(lake, ops.summarize(steps_of(lake)))
+        check = ops.Check("freshness", "freshness_bi_orders", ("gold", "gold", "bi_orders"), "pass")
+        ops.write_checks(lake, "quality", [check], CTX)
 
         from retail import catalog
 
         catalog.register(lake, glue, "data_ops", ops.ops_tables(lake))
-        for name in ("retail_step_details", "retail_executions"):
+        names = {t["Name"] for t in glue.get_tables(DatabaseName="data_ops")["TableList"]}
+        assert names == {"retail_step_details", "retail_executions", "retail_test_results"}
+        for name in ("retail_step_details", "retail_executions", "retail_test_results"):
             table = glue.get_table(DatabaseName="data_ops", Name=name)["Table"]
             assert [k["Name"] for k in table["PartitionKeys"]] == ["run_date"]
             parts = glue.get_partitions(DatabaseName="data_ops", TableName=name)["Partitions"]

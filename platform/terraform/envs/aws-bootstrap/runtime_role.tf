@@ -58,7 +58,7 @@ data "aws_iam_policy_document" "runtime" {
     actions = [
       "athena:StartQueryExecution", "athena:StopQueryExecution", "athena:GetQueryExecution",
       "athena:GetQueryResults", "athena:GetQueryRuntimeStatistics", "athena:ListQueryExecutions",
-      "athena:GetWorkGroup",
+      "athena:GetWorkGroup", "athena:BatchGetQueryExecution",
     ]
     resources = [local.workgroup]
   }
@@ -98,6 +98,13 @@ data "aws_iam_policy_document" "runtime" {
       variable = "cloudwatch:namespace"
       values   = ["Retail"]
     }
+  }
+  statement {
+    # retail.costs: the daily bill by service, for the data operations
+    # dashboard. Cost Explorer has no resources to scope to; each call is $0.01.
+    sid       = "Costs"
+    actions   = ["ce:GetCostAndUsage"]
+    resources = ["*"]
   }
 }
 

@@ -4,7 +4,8 @@ Each run of this DAG moves the retail simulation forward one day and carries
 that day through every layer of the lake (raw, bronze, silver, gold):
 
     replay_day -> wait_for_lag -> extract_store -> load_bronze -> build_warehouse
-                                -> compact_clickstream ------->   -> publish_silver_gold
+                                -> compact_clickstream ------->   -> check_quality
+                                                                 -> publish_silver_gold
                                                                  -> monitor
 
 * ``replay_day`` writes the day's orders, status changes, reviews and price
@@ -17,11 +18,16 @@ that day through every layer of the lake (raw, bronze, silver, gold):
   untouched JSON Lines; ``load_bronze`` types them into bronze Parquet.
 * ``compact_clickstream`` turns the raw web events into bronze Parquet, in
   parallel with the store's branch.
-* ``build_warehouse`` builds and tests silver and gold with dbt.
+* ``build_warehouse`` builds and tests silver and gold with dbt; every test's
+  result goes to the data quality table (``retail_test_results``).
+* ``check_quality`` checks gold against the outside world for the day just
+  replayed (``retail.quality``): every gold table has reached it (freshness),
+  and the day's orders, GMV and payments equal the truth ledger's
+  (reconciliation). Its results go to the same table.
 * ``publish_silver_gold`` copies the silver and gold tables to the lake as
   Parquet and, on S3, updates their tables in the Glue catalog, so Athena and
-  the dashboards on it see the new day. It runs only after every dbt test has
-  passed.
+  the dashboards on it see the new day. It runs only after every dbt test and
+  every quality check has passed.
 * ``monitor`` runs whatever happened before it: it rolls the steps every task
   recorded (``retail.ops``) up into the run's rows in ``retail_executions``
   (in ``data_ops``, the Glue database shared by every project's monitoring),
@@ -155,6 +161,14 @@ with DAG(
         append_env=True,
     )
 
+    check_quality = BashOperator(
+        task_id="check_quality",
+        bash_command=(
+            f"{BIN}/python -m retail.quality --warehouse {DATA}/warehouse/retail.duckdb"
+            f" --ledger-dir {DATA}/ledger --lake {LAKE_URL}"
+        ),
+    )
+
     publish_silver_gold = BashOperator(
         task_id="publish_silver_gold",
         bash_command=(
@@ -193,10 +207,10 @@ with DAG(
     )
 
     pipeline = [replay_day, wait_for_lag, extract_store, compact_clickstream, load_bronze,
-                build_warehouse, publish_silver_gold]  # fmt: skip
+                build_warehouse, check_quality, publish_silver_gold]  # fmt: skip
     replay_day >> wait_for_lag >> [extract_store, compact_clickstream]
     extract_store >> load_bronze
-    [load_bronze, compact_clickstream] >> build_warehouse >> publish_silver_gold
+    [load_bronze, compact_clickstream] >> build_warehouse >> check_quality >> publish_silver_gold
     pipeline >> monitor
     [*pipeline, monitor] >> fail_if_a_task_failed
     [*pipeline, monitor] >> heartbeat
