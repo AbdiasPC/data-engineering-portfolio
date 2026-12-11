@@ -219,6 +219,134 @@ charts:
     metrics: [customers, repeat_rate, orders_per_customer]
     limit: 36
 
+  # --- Data operations ---------------------------------------------------------------
+  ops_runs:
+    title: Runs
+    type: kpi
+    dataset: executions
+    metric: runs
+  ops_failed_loads:
+    title: Failed table loads
+    type: kpi
+    dataset: executions
+    metric: failed_loads
+  ops_rows_moved:
+    title: Rows moved
+    type: kpi
+    dataset: executions
+    metric: rows_moved
+  ops_rows_rejected:
+    title: Rows rejected
+    type: kpi
+    dataset: executions
+    metric: rows_rejected
+  ops_trend:
+    title: Table loads and failures by day
+    type: line
+    dataset: executions
+    metrics: [table_loads, failed_loads]
+    time_grain: P1D
+  ops_time_by_table:
+    title: Slowest tables (seconds per load)
+    type: bar
+    dataset: executions
+    metrics: [avg_load_seconds]
+    x: table_name
+    horizontal: true
+    limit: 15
+  ops_rows_by_layer:
+    title: Rows moved by layer
+    type: bar
+    dataset: executions
+    metrics: [rows_moved]
+    x: layer
+  ops_tables:
+    title: Tables
+    type: table
+    dataset: executions
+    groupby: [layer, table_name]
+    metrics: [failed_loads, table_loads, rows_moved, rows_rejected, avg_load_seconds]
+    limit: 100
+  dq_checks_run:
+    title: Checks run
+    type: kpi
+    dataset: test_results
+    metric: checks_run
+  dq_checks_failed:
+    title: Checks failed
+    type: kpi
+    dataset: test_results
+    metric: checks_failed
+  dq_checks_warned:
+    title: Warnings
+    type: kpi
+    dataset: test_results
+    metric: checks_warned
+  dq_pass_rate:
+    title: Checks passed
+    type: kpi
+    dataset: test_results
+    metric: pass_rate
+  dq_trend:
+    title: Failed checks and warnings by day
+    type: line
+    dataset: test_results
+    metrics: [checks_failed, checks_warned]
+    time_grain: P1D
+  dq_by_kind:
+    title: Checks by kind
+    type: bar
+    dataset: test_results
+    metrics: [checks_run]
+    x: kind
+    groupby: [status]
+    stacked: true
+  dq_checks:
+    title: Checks (problems first)
+    type: table
+    dataset: test_results
+    groupby: [kind, check_name, table_name, column_name]
+    metrics: [checks_failed, checks_warned, failing_rows, checks_run]
+    limit: 200
+  cost_aws:
+    title: AWS cost (before credits)
+    type: kpi
+    dataset: costs
+    metric: aws_cost
+  cost_athena:
+    title: Athena cost
+    type: kpi
+    dataset: costs
+    metric: athena_cost
+  cost_athena_gb:
+    title: Athena GB scanned
+    type: kpi
+    dataset: costs
+    metric: athena_gb
+  cost_athena_queries:
+    title: Athena queries
+    type: kpi
+    dataset: costs
+    metric: athena_queries
+  cost_trend:
+    title: AWS cost by day and service
+    type: bar
+    dataset: costs
+    metrics: [aws_cost]
+    x: cost_date
+    groupby: [service]
+    stacked: true
+    sort_by_x: true
+    filters: ["source = 'cost_explorer'"]
+  cost_by_service:
+    title: AWS cost by service
+    type: bar
+    dataset: costs
+    metrics: [aws_cost]
+    x: service
+    horizontal: true
+    filters: ["source = 'cost_explorer'"]
+
 dashboards:
   - key: sales
     title: "Retail: sales"
@@ -314,3 +442,34 @@ dashboards:
         height: 50
       - charts: [customers_cohort_table]
         height: 60
+
+  - key: operations
+    title: "Retail: data operations"
+    filters:
+      - {name: Date, type: time}
+    rows:
+      - markdown: >-
+          The pipeline's own monitoring, from the tables in **data_ops**. **Runs**: every
+          hourly run of retail_daily records what each step moved, rolled up per table
+          (retail_executions). **Data quality**: every dbt test, plus checks that gold
+          reached the replayed day (freshness) and matches the simulator's truth ledger
+          (reconciliation), in retail_test_results. A failed check stops publishing and emails
+          an alert. **Costs**: what AWS billed per service, before credits, and what Athena
+          scanned (retail_costs, collected daily; AWS reports a day late).
+        height: 16
+      - charts: [ops_runs, ops_failed_loads, ops_rows_moved, ops_rows_rejected]
+        height: 22
+      - charts: [ops_trend, ops_rows_by_layer]
+        height: 45
+      - charts: [ops_time_by_table, ops_tables]
+        height: 60
+      - charts: [dq_checks_run, dq_checks_failed, dq_checks_warned, dq_pass_rate]
+        height: 22
+      - charts: [dq_trend, dq_by_kind]
+        height: 45
+      - charts: [dq_checks]
+        height: 60
+      - charts: [cost_aws, cost_athena, cost_athena_gb, cost_athena_queries]
+        height: 22
+      - charts: [cost_trend, cost_by_service]
+        height: 50

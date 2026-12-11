@@ -34,7 +34,7 @@ flowchart LR
 ```
 
 [![Sales dashboard](scenarios/01-retail-ecommerce/bi/screenshots/sales.png)](scenarios/01-retail-ecommerce/bi/)
-<sub>The sales dashboard in Superset, answered by Athena after the full replay. [All five dashboards](scenarios/01-retail-ecommerce/bi/).</sub>
+<sub>The sales dashboard in Superset, answered by Athena after the full replay. [All the dashboards](scenarios/01-retail-ecommerce/bi/).</sub>
 
 | Result | Evidence |
 |---|---|

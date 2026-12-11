@@ -409,11 +409,11 @@ runtime-up: platform-check runtime-env ## Build and start Airflow (RUNTIME_MODE=
 	$(COMPOSE) up --detach --wait $(AIRFLOW_SERVICES)
 	@# locally, tasks reach the store container by name
 	@$(if $(filter local,$(RUNTIME_MODE)),docker network connect retail_default retail-db 2>/dev/null || true)
-	@for i in $$(seq 1 24); do \
-		$(AIRFLOW_EXEC) dags unpause retail_daily >/dev/null 2>&1 && break; \
-		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
-	done
-	@echo "Airflow is up ($(RUNTIME_MODE)) and retail_daily is unpaused. UI: http://localhost:8080 (make runtime-logins)."
+	@for dag in retail_daily retail_costs; do for i in $$(seq 1 24); do \
+		$(AIRFLOW_EXEC) dags unpause $$dag >/dev/null 2>&1 && break; \
+		echo "Waiting for Airflow to load $$dag..."; sleep 5; \
+	done; done
+	@echo "Airflow is up ($(RUNTIME_MODE)); retail_daily and retail_costs are unpaused. UI: http://localhost:8080 (make runtime-logins)."
 
 runtime-bi: platform-check runtime-env ## Start Superset with the retail dashboards (after the first run has built the warehouse)
 	@test -s data/warehouse/retail.duckdb || { echo "No warehouse yet: make airflow-trigger airflow-wait first"; exit 1; }

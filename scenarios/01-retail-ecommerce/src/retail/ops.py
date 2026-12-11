@@ -33,9 +33,18 @@ otherwise success), step counts, row totals, inputs and the first error. It's
 the baseline for alerts. A task Airflow retried counts its last attempt only;
 step_details keeps every attempt for diagnosis.
 
+**test_results** (``retail_test_results``): one row per data quality check per
+execution: every dbt test (``kind`` dbt_test), and the checks ``retail.quality``
+runs after the build (freshness, and reconciliation against the truth ledger).
+Each names the table and column it checked, its severity, status (pass, warn,
+fail, error, skipped), failing rows, and what was expected and observed.
+
+**costs** (``retail_costs``): what the account spends, one row per day and
+service (``retail.costs``, from Cost Explorer and the Athena workgroup).
+
 An execution is one Airflow DAG run (its run id) or one ``make`` command
 (``RETAIL_EXECUTION_ID``, set by the Makefile). Tests and data quality checks
-are not steps: they get their own table.
+are not steps: they get their own table, keyed by the same execution.
 
 Recording never breaks the data: if writing a record fails, the step warns and
 carries on.
@@ -67,6 +76,8 @@ from retail.lake import ObjectStore, open_store
 
 STEPS = "ops/step_details"
 EXECUTIONS = "ops/executions"
+CHECKS = "ops/test_results"
+COSTS = "ops/costs"
 LAKE_SCHEMA = os.environ.get("CATALOG_DATABASE") or "retail_lake"  # the lake's tables in Athena
 PROJECT = "retail"  # names this project's monitoring tables: retail_executions, ...
 OPS_DATABASE = "data_ops"  # the Glue database every project's monitoring tables share
@@ -131,6 +142,47 @@ EXECUTION_SCHEMA: dict[str, pl.DataType] = {
     "bytes_out": pl.Int64,
     "first_error": pl.String,
     "summarized_at": pl.Datetime("us"),
+}
+
+
+CHECK_SCHEMA: dict[str, pl.DataType] = {
+    "project": pl.String,
+    "execution_id": pl.String,
+    "check_id": pl.String,
+    "attempt": pl.Int64,
+    "orchestrator": pl.String,
+    "pipeline": pl.String,
+    "kind": pl.String,  # dbt_test | freshness | reconciliation
+    "check_name": pl.String,
+    "test_type": pl.String,  # not_null, unique, relationships, ..., or the kind
+    "layer": pl.String,
+    "schema_name": pl.String,
+    "table_name": pl.String,
+    "column_name": pl.String,
+    "severity": pl.String,  # error | warn
+    "status": pl.String,  # pass | warn | fail | error | skipped
+    "failures": pl.Int64,
+    "expected": pl.String,
+    "observed": pl.String,
+    "checked_day": pl.Date,  # the simulated day a freshness or reconciliation check is about
+    "started_at": pl.Datetime("us"),
+    "ended_at": pl.Datetime("us"),
+    "duration_seconds": pl.Float64,
+    "message": pl.String,
+    "recorded_at": pl.Datetime("us"),
+}
+
+COST_SCHEMA: dict[str, pl.DataType] = {
+    "project": pl.String,
+    "cost_date": pl.Date,
+    "source": pl.String,  # cost_explorer | athena
+    "service": pl.String,
+    "cost_usd": pl.Float64,
+    "usage_amount": pl.Float64,
+    "usage_unit": pl.String,
+    "queries": pl.Int64,
+    "bytes_scanned": pl.Int64,
+    "collected_at": pl.Datetime("us"),
 }
 
 
@@ -374,6 +426,127 @@ def publish_step(report) -> Step:
                 bytes_out=report.bytes)  # fmt: skip
 
 
+# --- data quality checks ------------------------------------------------------------
+
+
+@dataclass
+class Check:
+    kind: str  # dbt_test | freshness | reconciliation
+    name: str
+    target: Ref
+    status: str  # pass | warn | fail | error | skipped
+    severity: str = "error"
+    test_type: str | None = None
+    column: str | None = None
+    failures: int | None = None
+    expected: str | None = None
+    observed: str | None = None
+    checked_day: date | None = None
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    message: str | None = None
+    check_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def row(self, ctx: Context, recorded_at: datetime) -> dict:
+        started, ended = _utc(self.started_at) or recorded_at, _utc(self.ended_at) or recorded_at
+        layer, schema, table = self.target
+        return {
+            "project": PROJECT,
+            "execution_id": ctx.execution_id,
+            "check_id": self.check_id,
+            "attempt": ctx.attempt,
+            "orchestrator": ctx.orchestrator,
+            "pipeline": ctx.pipeline,
+            "kind": self.kind,
+            "check_name": self.name,
+            "test_type": self.test_type or self.kind,
+            "layer": layer,
+            "schema_name": schema,
+            "table_name": table,
+            "column_name": self.column,
+            "severity": self.severity,
+            "status": self.status,
+            "failures": self.failures,
+            "expected": self.expected,
+            "observed": self.observed,
+            "checked_day": self.checked_day,
+            "started_at": started,
+            "ended_at": ended,
+            "duration_seconds": (ended - started).total_seconds(),
+            "message": self.message[:2000] if self.message else None,
+            "recorded_at": recorded_at,
+        }
+
+    @property
+    def failed(self) -> bool:
+        """Fails the run: an error-severity check that didn't pass."""
+        return self.severity == "error" and self.status in ("fail", "error")
+
+
+def checks_frame(rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame(rows, schema=CHECK_SCHEMA, orient="row")
+
+
+def write_checks(lake: ObjectStore, task: str, checks: list[Check],
+                 ctx: Context | None = None) -> str | None:  # fmt: skip
+    """Write one task's checks as one Parquet file; returns the key (None if none)."""
+    if not checks:
+        return None
+    ctx = ctx or Context.from_env()
+    recorded_at = _now()
+    frame = checks_frame([c.row(ctx, recorded_at) for c in checks])
+    key = (
+        f"{CHECKS}/run_date={recorded_at.date().isoformat()}/"
+        f"{ctx.file_id}__{task}__a{ctx.attempt}__{uuid.uuid4().hex[:8]}.parquet"
+    )
+    buffer = io.BytesIO()
+    frame.write_parquet(buffer, compression="zstd")
+    lake.put(key, buffer.getvalue())
+    return key
+
+
+def _tested_node(node: dict, manifest: dict) -> dict | None:
+    """The model, seed or source a dbt test is about."""
+    nodes, sources = manifest.get("nodes", {}), manifest.get("sources", {})
+    attached = node.get("attached_node")
+    if attached and attached in nodes:
+        return nodes[attached]
+    for dep in node.get("depends_on", {}).get("nodes", []):
+        if dep in nodes or dep in sources:
+            return nodes.get(dep) or sources.get(dep)
+    return None
+
+
+def dbt_checks(run_results: dict, manifest: dict) -> list[Check]:
+    """One check per dbt test in the run, with the table and column it tested."""
+    checks = []
+    for result in run_results.get("results", []):
+        uid = result["unique_id"]
+        if not uid.startswith("test."):
+            continue
+        node = manifest["nodes"].get(uid, {})
+        tested = _tested_node(node, manifest)
+        if tested:
+            name = tested.get("alias") or tested.get("identifier") or tested["name"]
+            target: Ref = (tested["schema"], tested["schema"], name)
+        else:
+            target = WILDCARD
+        timing = {t["name"]: t for t in result.get("timing", [])}
+        window = timing.get("execute") or timing.get("compile") or {}
+        meta = node.get("test_metadata") or {}
+        status = result["status"]
+        checks.append(Check(
+            "dbt_test", node.get("name", uid), target, status,
+            severity=str(node.get("config", {}).get("severity", "error")).lower(),
+            test_type=meta.get("name", "singular"),
+            column=node.get("column_name") or meta.get("kwargs", {}).get("column_name"),
+            failures=result.get("failures"),
+            started_at=_utc(window.get("started_at")), ended_at=_utc(window.get("completed_at")),
+            message=result.get("message") if status != "pass" else None,
+        ))  # fmt: skip
+    return checks
+
+
 # --- dbt: one step per model and seed, from its run results -----------------------------
 
 _BRONZE_RDS = re.compile(r"bronze_rds\(\s*['\"](\w+)['\"]\s*\)")
@@ -443,9 +616,13 @@ def record_dbt(lake: ObjectStore, run_results_path: str | Path, manifest_path: s
     recorder = Recorder(lake, "dbt", ctx)
     run_results, manifest = Path(run_results_path), Path(manifest_path)
     if run_results.exists() and manifest.exists():
-        for step in dbt_steps(json.loads(run_results.read_text()),
-                              json.loads(manifest.read_text()), warehouse):  # fmt: skip
+        results, nodes = json.loads(run_results.read_text()), json.loads(manifest.read_text())
+        for step in dbt_steps(results, nodes, warehouse):
             recorder.add(step)
+        try:  # the tests go to the data quality table
+            write_checks(lake, "dbt", dbt_checks(results, nodes), recorder.ctx)
+        except Exception as error:  # monitoring must never break the data
+            print(f"warning: could not record dbt tests: {error}", file=sys.stderr)
     if exit_code and not any(s.status == "failed" for s in recorder.steps):
         why = f"dbt build exited with code {exit_code}"
         if not run_results.exists():
@@ -579,15 +756,20 @@ def write_executions(lake: ObjectStore, executions: pl.DataFrame) -> list[str]:
 
 # --- the catalog ------------------------------------------------------------------------
 
+# Every monitoring table: Glue name, folder in the lake, columns (run_date partitions each)
+OPS_TABLES: tuple[tuple[str, str, dict[str, pl.DataType]], ...] = (
+    (f"{PROJECT}_step_details", STEPS, STEP_SCHEMA),
+    (f"{PROJECT}_executions", EXECUTIONS, EXECUTION_SCHEMA),
+    (f"{PROJECT}_test_results", CHECKS, CHECK_SCHEMA),
+    (f"{PROJECT}_costs", COSTS, COST_SCHEMA),
+)
+
 
 def ops_tables(store: ObjectStore) -> list:
     from retail.catalog import LandingTable, glue_type
 
     tables = []
-    for name, prefix, schema in (
-        (f"{PROJECT}_step_details", STEPS, STEP_SCHEMA),
-        (f"{PROJECT}_executions", EXECUTIONS, EXECUTION_SCHEMA),
-    ):
+    for name, prefix, schema in OPS_TABLES:
         days = sorted({k.split("/")[2].removeprefix("run_date=")
                        for k in store.list(f"{prefix}/") if k.endswith(".parquet")})  # fmt: skip
         if days:

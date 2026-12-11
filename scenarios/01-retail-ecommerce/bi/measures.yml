@@ -57,6 +57,46 @@ datasets:
       first_order_month: First order month
       region: Region
       state: State
+  # The data operations monitor (retail.ops): its tables are in data_ops, not gold
+  executions:
+    table: retail_executions
+    schema: ops
+    time_column: started_at
+    description: One row per pipeline run and table it loaded, with status, rows and time.
+    labels:
+      started_at: Started
+      execution_id: Run
+      layer: Layer
+      schema_name: Schema
+      table_name: Table
+      status: Status
+      tasks: Tasks
+      first_error: First error
+  test_results:
+    table: retail_test_results
+    schema: ops
+    time_column: started_at
+    description: One row per data quality check per run, dbt tests, freshness and reconciliation.
+    labels:
+      started_at: Checked
+      execution_id: Run
+      kind: Kind
+      check_name: Check
+      test_type: Test type
+      table_name: Table
+      column_name: Column
+      severity: Severity
+      status: Status
+      checked_day: Simulated day
+  costs:
+    table: retail_costs
+    schema: ops
+    time_column: cost_date
+    description: Daily AWS spend per service (before credits), and Athena usage.
+    labels:
+      cost_date: Date
+      source: Source
+      service: Service
 
 measures:
   # --- Sales (sales_daily) ------------------------------------------------------
@@ -294,3 +334,126 @@ measures:
     superset: CAST(SUM(orders) AS DOUBLE) / NULLIF(SUM(customer_flag), 0)
     quicksight: sum({orders}) / sum({customer_flag})
     format: ",.3f"
+
+  # --- Data operations: runs (executions) ----------------------------------------
+  - name: runs
+    label: Runs
+    dataset: executions
+    definition: Pipeline runs (one Airflow DAG run, or one make command) that recorded a table.
+    superset: COUNT(DISTINCT execution_id)
+    quicksight: distinct_count({execution_id})
+    format: ",.0f"
+
+  - name: table_loads
+    label: Table loads
+    dataset: executions
+    definition: Tables a run loaded, one per run and table (layer by layer).
+    superset: COUNT(*)
+    quicksight: count({table_name})
+    format: ",.0f"
+
+  - name: failed_loads
+    label: Failed table loads
+    dataset: executions
+    definition: Table loads with at least one failed step. Each one fails its run and sends an alert.
+    superset: SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)
+    quicksight: sum(ifelse({status} = 'failed', 1, 0))
+    format: ",.0f"
+
+  - name: rows_moved
+    label: Rows moved
+    dataset: executions
+    definition: Rows written by every step, from the store to raw and through to gold.
+    superset: SUM(rows_out)
+    quicksight: sum({rows_out})
+    format: ",.0f"
+
+  - name: rows_rejected
+    label: Rows rejected
+    dataset: executions
+    definition: Rows a step refused and quarantined (malformed web events), never dropped silently.
+    superset: SUM(rows_rejected)
+    quicksight: sum({rows_rejected})
+    format: ",.0f"
+
+  - name: avg_load_seconds
+    label: Seconds per table load
+    dataset: executions
+    definition: Average time from a table's first step to its last, over the loads that ran.
+    superset: CAST(SUM(duration_seconds) AS DOUBLE) / NULLIF(SUM(CASE WHEN status <> 'skipped' THEN 1 ELSE 0 END), 0)
+    quicksight: sum({duration_seconds}) / sum(ifelse({status} <> 'skipped', 1, 0))
+    format: ",.1f"
+
+  # --- Data operations: data quality (test_results) ---------------------------------
+  - name: checks_run
+    label: Checks run
+    dataset: test_results
+    definition: Data quality checks run, dbt tests plus freshness and reconciliation.
+    superset: SUM(CASE WHEN status <> 'skipped' THEN 1 ELSE 0 END)
+    quicksight: sum(ifelse({status} <> 'skipped', 1, 0))
+    format: ",.0f"
+
+  - name: checks_failed
+    label: Checks failed
+    dataset: test_results
+    definition: Checks that failed or errored. An error-severity one stops publishing and fails the run.
+    superset: SUM(CASE WHEN status IN ('fail', 'error') THEN 1 ELSE 0 END)
+    quicksight: sum(ifelse({status} = 'fail' OR {status} = 'error', 1, 0))
+    format: ",.0f"
+
+  - name: checks_warned
+    label: Warnings
+    dataset: test_results
+    definition: Checks that found problems but only warn, such as known issues in Olist's own data.
+    superset: SUM(CASE WHEN status = 'warn' THEN 1 ELSE 0 END)
+    quicksight: sum(ifelse({status} = 'warn', 1, 0))
+    format: ",.0f"
+
+  - name: pass_rate
+    label: Checks passed
+    dataset: test_results
+    definition: Share of the checks run that passed outright.
+    superset: CAST(SUM(CASE WHEN status = 'pass' THEN 1 ELSE 0 END) AS DOUBLE) / NULLIF(SUM(CASE WHEN status <> 'skipped' THEN 1 ELSE 0 END), 0)
+    quicksight: sum(ifelse({status} = 'pass', 1, 0)) / sum(ifelse({status} <> 'skipped', 1, 0))
+    format: ".1%"
+
+  - name: failing_rows
+    label: Rows failing
+    dataset: test_results
+    definition: Rows the checks flagged (for dbt tests, the rows the test query returned).
+    superset: SUM(failures)
+    quicksight: sum({failures})
+    format: ",.0f"
+
+  # --- Data operations: costs ----------------------------------------------------
+  - name: aws_cost
+    label: AWS cost (US$)
+    dataset: costs
+    definition: What the account was billed per service, from Cost Explorer, before credits.
+    superset: SUM(CASE WHEN source = 'cost_explorer' THEN cost_usd ELSE 0 END)
+    quicksight: sum(ifelse({source} = 'cost_explorer', {cost_usd}, 0))
+    format: "$,.2f"
+
+  - name: athena_cost
+    label: Athena cost (US$)
+    dataset: costs
+    definition: What the Athena workgroup's queries cost at $5 per TB scanned, 10 MB minimum each.
+    superset: SUM(CASE WHEN source = 'athena' THEN cost_usd ELSE 0 END)
+    quicksight: sum(ifelse({source} = 'athena', {cost_usd}, 0))
+    format: "$,.4f"
+
+  - name: athena_gb
+    label: Athena GB scanned
+    dataset: costs
+    definition: Data the Athena workgroup's queries scanned (dashboards, SQL Lab, checks).
+    superset: SUM(CASE WHEN source = 'athena' THEN usage_amount ELSE 0 END)
+    quicksight: sum(ifelse({source} = 'athena', {usage_amount}, 0))
+    format: ",.2f"
+
+  - name: athena_queries
+    label: Athena queries
+    dataset: costs
+    definition: Queries the Athena workgroup ran.
+    superset: SUM(queries)
+    quicksight: sum({queries})
+    format: ",.0f"

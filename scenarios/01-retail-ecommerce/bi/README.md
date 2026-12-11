@@ -1,6 +1,6 @@
 # BI prototype: Superset on the gold layer
 
-Five dashboards on the retail gold layer, built locally in Apache Superset before the cloud step. The point is to settle what each dashboard shows and what every number should be, so the cloud step is a change of connection, checked against known numbers, not a rebuild.
+Five dashboards on the retail gold layer, and one on the pipeline that builds it, built locally in Apache Superset before the cloud step. The point is to settle what each dashboard shows and what every number should be, so the cloud step is a change of connection, checked against known numbers, not a rebuild.
 
 | Dashboard | Answers |
 |---|---|
@@ -9,6 +9,7 @@ Five dashboards on the retail gold layer, built locally in Apache Superset befor
 | **Vouchers** | How much is paid with vouchers, and whether vouchers look like compensation (after bad experiences) or campaigns |
 | **Website funnel** | How sessions convert by channel and device, step by step |
 | **Customers** | How many people buy, how many come back, by region and first-order month |
+| **Data operations** | Whether the pipeline is healthy: runs, failed loads, rows moved and rejected, data quality checks, and what AWS costs per day. Reads the monitoring tables in `data_ops`, not gold ([details](../README.md#data-operations-monitor)) |
 
 ![Sales dashboard](screenshots/sales.png)
 

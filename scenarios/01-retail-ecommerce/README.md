@@ -54,8 +54,9 @@ dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on eve
 | Gold layer (`dbt/models/gold`) | Star schema: facts, dimensions, SCD2 products, delivery snapshot, daily aggregates for BI | Done |
 | Orchestration ([`platform/airflow`](../../platform/airflow/), [`platform/runtime`](../../platform/runtime/)) | Airflow on Docker Compose, on an AWS VM, runs the daily pipeline every hour, one simulated day per run; CI runs the same stack | Done |
 | Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
-| BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
+| BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, and a sixth on the pipeline itself, generated from a shared measures file that also holds the QuickSight formulas | Done |
 | Operations monitor (`ops.py`, [below](#data-operations-monitor)) | Every hop between layers recorded as a step; rolled up into one row per execution and table, with failures failing the run. In the lake and the Glue catalog | Done |
+| Data quality and costs (`quality.py`, `costs.py`, [below](#data-quality-checks)) | Every dbt test, gold freshness and a reconciliation with the truth ledger, recorded per run; the daily AWS bill by service; a Superset dashboard on all of it | Done |
 | Cloud window ([case study](#on-aws-case-study)) | The lake, state, catalog and Athena on real AWS, built by Terraform; the dashboards run on Athena and match local to the cent. Redshift and Amazon Quick were evaluated and left out, with the reasons | Done |
 | CI against AWS | Terraform plan on every pull request and apply on merge, signed in through OIDC (no stored keys) | Done |
 
@@ -233,6 +234,8 @@ Every step that moves data between layers records what it did, and a summary rol
 |---|---|---|
 | `retail_executions` | One row per execution, layer, schema and table | The baseline: did this table load in this run, how many rows, how long. Status is `failed` if any step failed, `skipped` if it ran and found nothing new, otherwise `success`. Alerts start here |
 | `retail_step_details` | One row per hop (extract, load_bronze, compact, dbt model, publish) | Diagnosis: where in the chain a table lost time or rows. Each row repeats its table's `layer`, `schema_name` and `table_name`, so it aggregates straight into its execution |
+| `retail_test_results` | One row per check, per run and attempt | Data quality: every dbt test, the freshness of gold and the reconciliation with the ledger ([below](#data-quality-checks)) |
+| `retail_costs` | One row per day, source and service | What the platform costs: the AWS bill by service, and Athena's queries and bytes scanned ([below](#costs)) |
 
 The hops recorded, written as layer.schema.table:
 
@@ -250,9 +253,10 @@ The hops recorded, written as layer.schema.table:
 - **Nothing new is not missing:** a step that ran and found nothing to move is recorded as `skipped`, so a table that's absent from a run means the step didn't run at all.
 - **Failures fail the run:** in Airflow, the `monitor` task runs after everything, even a failure, and fails if any table failed. A task killed before it could record anything still fails the run, through `fail_if_a_task_failed`.
 - **Monitoring never breaks the data:** if writing a record fails, the step warns and carries on.
-- **Monitoring has its own database:** analysts browsing `retail_lake` see business data only, access can be granted per database, and the data quality and cost tables will join these in `data_ops`.
+- **Monitoring has its own database:** analysts browsing `retail_lake` see business data only, access can be granted per database, and the data quality and cost tables sit next to these in `data_ops`.
 - **History before `project` existed:** step files recorded earlier have no `project` column. Summarizing reads them as this project's, so `python -m retail.ops summarize --all --days 90 --lake … --ops-database data_ops` rewrites the older executions with `project = 'retail'`. Those old step files aren't rewritten, so in `retail_step_details` their `project` is NULL.
 - **dbt tests aren't steps.** They go to their own data quality table, next.
+- **The dashboard:** *Retail: data operations* in Superset shows all four tables: runs, failed loads, rows moved and rejected, time by table, checks passed and failed, and the bill. On a laptop, `make runtime-bi` copies them into the DuckDB snapshot's `data_ops` schema.
 
 ```sql
 -- the last runs, table by table
@@ -261,6 +265,35 @@ FROM data_ops.retail_executions
 WHERE run_date >= cast(current_date - interval '1' day AS varchar)
 ORDER BY started_at DESC;
 ```
+
+### Data quality checks
+
+Every check the pipeline runs lands in `retail_test_results`, with the same execution id as the steps, so a failed run shows both what broke and what it moved. Three kinds:
+
+| Kind | Where it runs | What it checks |
+|---|---|---|
+| `dbt_test` | `build_warehouse` | Every dbt test of the build, with its type (`unique`, `not_null`, `relationships`, `accepted_values`, or `singular` for the SQL tests in `dbt/tests`), the column, its severity and the number of failing rows |
+| `freshness` | `check_quality` | Each gold table reaches the last simulated day in the ledger. Facts and BI tables are errors; sessions and the funnel are warnings, since a day can have no web traffic |
+| `reconciliation` | `check_quality` | Gold against the truth ledger for that day: new orders, GMV (sum of item prices) and payments, to the cent |
+
+- **Errors stop publishing.** `check_quality` runs between `build_warehouse` and `publish_silver_gold` and fails if any error-level check fails, so the lake never gets a gold that's late or disagrees with the ledger. Warnings are recorded, and the run goes on.
+- **The ledger is the referee.** The simulator writes what it did to the ledger independently of the store, so reconciling against it catches anything lost or doubled between the store and gold. `tests/test_silver.py` runs the same checks on a full replay, day by day, and shows they catch a deleted order and a stalled gold.
+- **Checking never breaks the data.** If recording the dbt tests fails, the task warns and carries on, like the steps.
+
+```sql
+-- what failed or warned this week
+SELECT checked_day, kind, check_name, table_name, column_name, severity, status, failures, message
+FROM data_ops.retail_test_results
+WHERE run_date >= cast(current_date - interval '7' day AS varchar) AND status <> 'pass'
+ORDER BY started_at DESC;
+```
+
+### Costs
+
+The `retail_costs` DAG runs once a day (06:30 UTC) and writes the last three days to `retail_costs`. Three days, because AWS keeps revising its numbers for a day or two; each file for a day is overwritten.
+
+- **AWS bill** (`source = 'cost_explorer'`): unblended cost per service from Cost Explorer, without credits and refunds, so it shows what the platform uses, not what the Free plan's credits cover. Cost Explorer charges $0.01 a request: about $0.30 a month.
+- **Athena** (`source = 'athena'`): queries in the `retail` workgroup, bytes scanned and their cost ($5 per TB, at least 10 MB per query). The bill shows Athena a day late and in total; this shows it per day, straight from the queries.
 
 ### Why the store database isn't partitioned
 
