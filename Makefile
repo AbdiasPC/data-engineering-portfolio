@@ -362,8 +362,10 @@ DUCKDB_VERSION := $(shell awk '/^name = "duckdb"$$/ {getline; gsub(/[^0-9.]/, ""
 BI_DIR := scenarios/01-retail-ecommerce/bi
 PIPELINE_RUN = $(COMPOSE) run --rm --no-deps -v $(CURDIR)/$(BI_DIR):/opt/retail/bi:ro \
 	--entrypoint /opt/pipeline/bin/python airflow-scheduler
-# The dashboards read gold through Athena on AWS, or a DuckDB copy of it locally
-BI_DATABASE_URI = $(if $(filter aws,$(RUNTIME_MODE)),awsathena+rest://@athena.$(AWS_REGION).amazonaws.com:443/$(CATALOG_DATABASE)?work_group=$(ATHENA_WORKGROUP),duckdb:////app/bi/retail.duckdb)
+# The dashboards read gold through Athena on AWS, or a DuckDB copy of it locally.
+# catalog_name: PyAthena asks for "awsdatacatalog" by default, and IAM compares
+# the catalog's ARN case-sensitively, so name it as the VM's role allows it.
+BI_DATABASE_URI = $(if $(filter aws,$(RUNTIME_MODE)),awsathena+rest://@athena.$(AWS_REGION).amazonaws.com:443/$(CATALOG_DATABASE)?work_group=$(ATHENA_WORKGROUP)&catalog_name=AwsDataCatalog,duckdb:////app/bi/retail.duckdb)
 BI_SCHEMA = $(if $(filter aws,$(RUNTIME_MODE)),$(CATALOG_DATABASE),gold)
 
 runtime-env:
