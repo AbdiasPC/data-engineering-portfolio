@@ -265,6 +265,19 @@ data "aws_iam_policy_document" "write" {
     actions   = ["secretsmanager:CreateSecret", "secretsmanager:TagResource", "secretsmanager:DeleteSecret", "secretsmanager:DescribeSecret", "secretsmanager:RotateSecret"]
     resources = [local.rds_secrets]
   }
+  statement {
+    # The encrypted disk, database and secret use the account's AWS managed
+    # keys (aws/ebs, aws/rds, aws/secretsmanager); the caller must be allowed
+    # to use them, only through those three services
+    sid       = "UseManagedKeys"
+    actions   = ["kms:DescribeKey", "kms:CreateGrant", "kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey*", "kms:ReEncrypt*"]
+    resources = ["arn:aws:kms:${var.region}:${local.account}:key/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ec2.${var.region}.amazonaws.com", "rds.${var.region}.amazonaws.com", "secretsmanager.${var.region}.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role" "plan" {
