@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Download kind, kubectl, helm, terraform and the AWS CLI at pinned versions into a
-# folder inside the repository (default .tools/bin), checking each download
-# against the checksum or signature its project publishes. Nothing is installed
-# system-wide, and tools already at the right version are skipped. Run through
-# `make tools`.
+# Download kind, kubectl, helm, terraform, the AWS CLI and its Session Manager
+# plugin at pinned versions into a folder inside the repository (default
+# .tools/bin), checking each download against the checksum or signature its
+# project publishes. Nothing is installed system-wide, and tools already at the
+# right version are skipped. Run through `make tools`.
 set -euo pipefail
 
 : "${KIND_VERSION:?}" "${KUBECTL_VERSION:?}" "${HELM_VERSION:?}" "${TERRAFORM_VERSION:?}" "${AWSCLI_VERSION:?}"
@@ -151,6 +151,32 @@ XML
     "$tmp/aws/install" --install-dir "$aws_home" --bin-dir "$tmp/aws-bin" >/dev/null
   fi
   ln -sfn "$(cd "$aws_home" && pwd)/$([[ "$os" == darwin ]] && echo aws || echo v2/current/bin/aws)" "$DEST/aws"
+fi
+
+# The Session Manager plugin, which the AWS CLI runs for `ssm start-session`
+# (make vm-shell, vm-airflow-ui, vm-superset). The macOS binary must be signed by
+# a certificate Apple issued to Amazon's team ID; codesign checks the whole chain.
+# On Linux, only CI runs this script and it never opens sessions: install the
+# plugin with your package manager if you need it there.
+if [[ -n "${SSM_PLUGIN_VERSION:-}" ]]; then
+  if current session-manager-plugin "$SSM_PLUGIN_VERSION" --version; then
+    echo "session-manager-plugin $SSM_PLUGIN_VERSION already installed"
+  elif [[ "$os" == darwin ]]; then
+    echo "Downloading session-manager-plugin $SSM_PLUGIN_VERSION ($os/$arch)"
+    case "$arch" in amd64) ssm_platform=mac ;; arm64) ssm_platform=mac_arm64 ;; esac
+    curl -fsSL --retry 3 -o "$tmp/ssm.zip" \
+      "https://s3.amazonaws.com/session-manager-downloads/plugin/$SSM_PLUGIN_VERSION/$ssm_platform/sessionmanager-bundle.zip"
+    unzip -q -o "$tmp/ssm.zip" -d "$tmp"
+    ssm_bin="$tmp/sessionmanager-bundle/bin/session-manager-plugin"
+    if ! codesign --verify --strict \
+      -R="anchor apple generic and certificate leaf[subject.OU] = \"$AWSCLI_APPLE_TEAM\"" "$ssm_bin" 2>/dev/null; then
+      echo "The Session Manager plugin isn't signed by Amazon" >&2
+      exit 1
+    fi
+    install -m 0755 "$ssm_bin" "$DEST/session-manager-plugin"
+  else
+    echo "session-manager-plugin: skipped on $os (install it with your package manager to use make vm-shell)"
+  fi
 fi
 
 echo "Tools ready in $DEST"

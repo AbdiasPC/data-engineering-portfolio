@@ -1,5 +1,6 @@
 # AWS environment: the same retail storage as envs/local, on the real account,
-# plus the Athena query layer, which only this environment has.
+# plus the Athena query layer and the runtime (a VM and the store database on
+# RDS), which only this environment has.
 #
 # Credentials come from the AWS CLI login (make aws-login): short-lived, rotated
 # by the CLI, no access keys anywhere. State lives in the S3 bucket created by
@@ -66,6 +67,15 @@ module "retail_analytics" {
   allow_destroy       = var.allow_destroy
 }
 
+# Where the pipeline runs: the VM (Airflow and Superset) and the store database.
+# The VM's role and instance profile come from envs/aws-bootstrap.
+module "retail_runtime" {
+  source = "../../modules/retail_runtime"
+
+  instance_profile_name = "retail-runtime"
+  allow_destroy         = var.allow_destroy
+}
+
 output "lake_url" {
   value = module.retail_data.lake_url
 }
@@ -88,4 +98,20 @@ output "athena_workgroup" {
 
 output "athena_results_url" {
   value = module.retail_analytics.results_url
+}
+
+output "runtime_instance_id" {
+  value = module.retail_runtime.instance_id
+}
+
+output "store_db_identifier" {
+  value = module.retail_runtime.db_identifier
+}
+
+output "store_db_endpoint" {
+  value = module.retail_runtime.db_endpoint
+}
+
+output "store_db_secret_arn" {
+  value = module.retail_runtime.db_secret_arn
 }
