@@ -1,0 +1,155 @@
+# The retail runtime: Airflow (LocalExecutor) and Superset, one Docker Compose
+# project. It runs on the AWS VM (module retail_runtime) and, the same way, in
+# CI or on a laptop with a local lake. Started by `make runtime-up`, which writes
+# the settings and secrets this file reads into data/runtime/runtime.env and
+# passes it with --env-file. Paths are relative to this folder.
+#
+# Nothing listens beyond the machine: both UIs are bound to 127.0.0.1, and on
+# the VM you reach them through Systems Manager (make vm-airflow-ui,
+# make vm-superset). Every service restarts with Docker, so the stack comes back
+# by itself after make project-resume.
+name: retail
+
+x-airflow: &airflow
+  image: retail-airflow:${AIRFLOW_VERSION:-3.2.2}
+  build:
+    context: ../..
+    dockerfile: platform/airflow/Dockerfile
+    args:
+      AIRFLOW_VERSION: ${AIRFLOW_VERSION:-3.2.2}
+  # Files written to data/ belong to the user who runs make; group 0 is what the
+  # Airflow image expects for any user ID.
+  user: "${RUNTIME_UID:-50000}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?}@airflow-db/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    # make runtime-up unpauses the DAG once the stack is ready
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # What the DAG reads (see platform/airflow/dags/retail_daily.py)
+    RETAIL_DATA_DIR: /opt/retail/data
+    RETAIL_SCHEDULE: ${RETAIL_SCHEDULE:-@hourly}
+    RETAIL_CLICKSTREAM_SCALE: ${RETAIL_CLICKSTREAM_SCALE:-0.1}
+    RETAIL_LAKE_URL: ${RETAIL_LAKE_URL:-file:///opt/retail/data/lake}
+    RETAIL_STATE_URL: ${RETAIL_STATE_URL:-file:///opt/retail/data/state}
+    RETAIL_CATALOG_DATABASE: ${RETAIL_CATALOG_DATABASE:-retail_lake}
+    RETAIL_OPS_DATABASE: ${RETAIL_OPS_DATABASE:-data_ops}
+    # The store: a fixed URL locally, or on AWS the RDS host and the secret
+    # holding its current password (read by each task when it starts)
+    RETAIL_DATABASE_URL: ${RETAIL_DATABASE_URL:-}
+    RETAIL_DATABASE_HOST: ${RETAIL_DATABASE_HOST:-}
+    RETAIL_DATABASE_SECRET_ARN: ${RETAIL_DATABASE_SECRET_ARN:-}
+    # On AWS, credentials come from the VM's role through the instance
+    # metadata service (hop limit 2 lets containers reach it): no keys here.
+    AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-2}
+  volumes:
+    - ../../data:/opt/retail/data
+    - ../../data/airflow/logs:/opt/airflow/logs
+  restart: unless-stopped
+  depends_on: &airflow-depends
+    airflow-db:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  # Airflow's own metadata. Run history of record is the data_ops catalog
+  # (retail_executions), so this database can be rebuilt without losing it.
+  airflow-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?}
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 10
+    restart: unless-stopped
+
+  # Migrates the metadata database and creates the admin user, then exits
+  airflow-init:
+    <<: *airflow
+    command: version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?}
+    restart: "no"
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+
+  airflow-apiserver:
+    <<: *airflow
+    command: api-server
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # Runs the tasks too (LocalExecutor): no workers, no Redis
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # The dashboards. On AWS they query gold in the lake through Athena with the
+  # VM's role; locally they read data/bi/retail.duckdb. Metadata (users,
+  # imported dashboards) is a SQLite file in data/superset.
+  superset:
+    image: retail-superset:${SUPERSET_VERSION:-6.1.0}
+    build:
+      context: ../..
+      dockerfile: platform/superset/Dockerfile
+      args:
+        SUPERSET_VERSION: ${SUPERSET_VERSION:-6.1.0}
+        DUCKDB_VERSION: ${DUCKDB_VERSION:?}
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-2}
+    volumes:
+      - ../../data/superset:/app/superset_home
+      - ../../data/bi:/app/bi:ro
+    ports:
+      - "127.0.0.1:8088:8088"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8088/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  airflow-db:

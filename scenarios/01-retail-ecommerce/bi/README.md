@@ -25,27 +25,17 @@ Screenshots from the full Olist dataset with seven replayed days. Olist data © 
 
 ## Run it
 
-With gold built (`make transform`) and Docker running:
+Superset runs on the AWS VM, next to Airflow ([`platform/runtime`](../../../platform/runtime/)), and reads gold in the lake through Athena:
 
 ```bash
-make bi-up       # build the image, snapshot gold, start Superset, import the dashboards
-                 # → http://localhost:8088, admin / admin
-make bi-refresh  # after new data or a dashboard change: re-snapshot and re-import
-make bi-check    # run every chart through Superset and print the headline numbers
-make bi-down     # stop Superset (dashboards and users stay in data/superset)
+make vm-superset   # http://localhost:8088 through Systems Manager (Ctrl+C to stop)
+make vm-logins     # the admin password
+make vm-run CMD='make bi-check RUNTIME_MODE=aws'   # every chart, answered by Athena
 ```
 
-Nothing to install besides Docker: Superset runs from the official image, plus the DuckDB and Athena drivers.
+`make vm-deploy` (re)generates the dashboards from the files in this folder and imports them. Superset uses the VM's role for Athena: no login, no expiry.
 
-### On AWS: the same dashboards through Athena
-
-```bash
-make publish ON_AWS=1   # silver and gold to the lake as Parquet, tables in the Glue catalog
-make bi-up ON_AWS=1     # same dashboards, reading gold through Athena
-make bi-check           # every chart, now answered by Athena
-```
-
-Only the connection changes. Charts, measures and filters are the same files, and the database keeps its id, so switching back and forth re-points the existing dashboards instead of copying them. Superset uses your `aws login` session: `~/.aws` is shared with the container, and boto3 refreshes the short-lived credentials like the CLI does, for up to 12 hours. After that, run `make aws-login` again.
+The same stack runs on a laptop or in CI with `RUNTIME_MODE=local`: `make runtime-bi` reads a DuckDB copy of gold instead, then `make bi-check`. Only the connection changes. Charts, measures and filters are the same files, and the database keeps its id, so switching re-points the existing dashboards instead of copying them.
 
 Every query runs in the `retail` workgroup, so the 1 GB scan limit and the expiring results bucket apply. Gold is a few MB, so a full dashboard costs a fraction of a cent.
 
@@ -60,11 +50,11 @@ Amazon Quick isn't used. On this account's plan, Quick Free and Plus don't inclu
 - [`measures.yml`](measures.yml) holds every number a dashboard shows. Each measure has a plain-English definition, its Superset SQL, its QuickSight formula and its format. Superset stores them as each dataset's metrics, with the QuickSight formula kept alongside.
 - [`dashboards.yml`](dashboards.yml) is a short spec of the charts and dashboards: type, dataset, measures, grouping, filters and layout.
 
-`make bi-up` turns them into a Superset import bundle (`python -m retail.bi bundle`) and imports it with overwrite, so the dashboards always match the files. A change goes through a pull request like any other code. Editing in the UI works too, but the next import replaces those edits. Export them back into the spec if they should stay.
+`make runtime-bi` turns them into a Superset import bundle (`python -m retail.bi bundle`) and imports it with overwrite, so the dashboards always match the files. A change goes through a pull request like any other code. Editing in the UI works too, but the next import replaces those edits. Export them back into the spec if they should stay.
 
 **Logic lives in gold, not in the BI tool.** The four `bi_*` tables in gold (dbt models) do the joins and turn yes/no facts into 0/1 columns, since QuickSight has no boolean type. What's left in the BI tool is sums and ratios of sums. So the two tools can't disagree on the business logic, and every rate is `sum(flag) / sum(base flag)` in both. An average of row-level ratios is never used, because it gives wrong totals.
 
-**A snapshot, not the live warehouse.** Superset reads `data/bi/retail.duckdb`, a read-only copy of gold (`make bi-snapshot`). Airflow rebuilds the warehouse every hour, and DuckDB allows one writer: reading the copy means Superset never blocks a build, and numbers don't change mid-session. The copy is written aside and renamed into place, so it's never half-written.
+**Locally, a snapshot, not the live warehouse.** With `RUNTIME_MODE=local`, Superset reads `data/bi/retail.duckdb`, a read-only copy of gold that `make runtime-bi` takes. Airflow rebuilds the warehouse every hour, and DuckDB allows one writer: reading the copy means Superset never blocks a build, and numbers don't change mid-session. The copy is written aside and renamed into place, so it's never half-written.
 
 ## Checks
 

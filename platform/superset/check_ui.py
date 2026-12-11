@@ -9,6 +9,7 @@ Needs Playwright with Chromium (pip install playwright; playwright install chrom
 """
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -30,7 +31,7 @@ def main() -> int:
     parser.add_argument("--url", default="http://localhost:8088")
     parser.add_argument("--out", type=Path, default=Path("data/bi/screenshots"))
     parser.add_argument("--user", default="admin")
-    parser.add_argument("--password", default="admin")
+    parser.add_argument("--password", default=os.environ.get("SUPERSET_ADMIN_PASSWORD", "admin"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 

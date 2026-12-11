@@ -67,16 +67,13 @@ AWS_STATE_BUCKET ?=
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: vm-shell vm-airflow-ui vm-superset project-status project-pause project-resume
-.PHONY: bi-snapshot bi-bundle bi-image bi-up bi-refresh bi-check bi-down
-.PHONY: FORCE airflow-aws-login tools airflow-wait test-dags platform-check cluster-up cluster-down airflow-image airflow-up airflow-down airflow-ui airflow-trigger
+.PHONY: vm-run vm-deploy vm-logins
+.PHONY: bi-check
+.PHONY: tools test-dags platform-check runtime-env runtime-up runtime-bi runtime-down runtime-ps runtime-logins
+.PHONY: airflow-trigger airflow-wait airflow-task
 
-# Orchestration: Airflow on a local kind cluster (needs Docker, kind, kubectl and helm)
-CLUSTER ?= data-platform
-# kind, kubectl, helm, terraform and the AWS CLI are downloaded into the repository by
-# `make tools`, at these versions, and every target uses those copies first
-KIND_VERSION ?= v0.33.0
-KUBECTL_VERSION ?= v1.37.0
-HELM_VERSION ?= v4.3.2
+# terraform, the AWS CLI and its Session Manager plugin are downloaded into the
+# repository by `make tools`, at these versions, and every target uses those copies
 TERRAFORM_VERSION ?= v1.17.3
 # 2.32.0 or later is needed for `aws login`
 AWSCLI_VERSION ?= 2.43.4
@@ -85,9 +82,6 @@ SSM_PLUGIN_VERSION ?= 1.2.896.0
 TOOLS_BIN := $(CURDIR)/.tools/bin
 # Called by full path: macOS ships make 3.81, which runs simple commands with
 # its original PATH and would miss tools added to it here.
-KIND := $(TOOLS_BIN)/kind
-KUBECTL := $(TOOLS_BIN)/kubectl
-HELM := $(TOOLS_BIN)/helm
 TERRAFORM := $(TOOLS_BIN)/terraform
 AWS := $(TOOLS_BIN)/aws
 
@@ -106,13 +100,9 @@ endif
 AWS_RUN_ENV = $(if $(ON_AWS),eval "$$($(AWS) configure export-credentials --profile $(AWS_LOGIN_PROFILE) --format env)" && \
 	AWS_DEFAULT_REGION=$(AWS_REGION),)
 AIRFLOW_VERSION ?= 3.2.2
-AIRFLOW_CHART_VERSION ?= 1.22.0
-AIRFLOW_NS ?= airflow
-# A new tag on every deploy, so Kubernetes always restarts pods on the new code
-AIRFLOW_IMAGE := retail-airflow:local-$(shell date +%Y%m%d%H%M%S)
 AIRFLOW_VENV := .venv-airflow
 
-setup: ## Create .venv (Python version in .python-version) and download kind, kubectl, helm, terraform and the AWS CLI
+setup: ## Create .venv (Python version in .python-version) and download terraform, the AWS CLI and its Session Manager plugin
 	@command -v $(UV) >/dev/null 2>&1 || { \
 		echo "uv is not installed. On macOS: brew install uv"; \
 		echo "Other systems: https://docs.astral.sh/uv/getting-started/installation/"; \
@@ -346,152 +336,114 @@ test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned wit
 		--constraint https://raw.githubusercontent.com/apache/airflow/constraints-$(AIRFLOW_VERSION)/constraints-3.12.txt
 	$(AIRFLOW_VENV)/bin/pytest -q platform/airflow/tests
 
-tools: ## Download kind, kubectl, helm, terraform, the AWS CLI and its Session Manager plugin (pinned, verified) into .tools/bin
-	@KIND_VERSION=$(KIND_VERSION) KUBECTL_VERSION=$(KUBECTL_VERSION) HELM_VERSION=$(HELM_VERSION) \
-		TERRAFORM_VERSION=$(TERRAFORM_VERSION) AWSCLI_VERSION=$(AWSCLI_VERSION) \
+tools: ## Download terraform, the AWS CLI and its Session Manager plugin (pinned, verified) into .tools/bin
+	@TERRAFORM_VERSION=$(TERRAFORM_VERSION) AWSCLI_VERSION=$(AWSCLI_VERSION) \
 		SSM_PLUGIN_VERSION=$(SSM_PLUGIN_VERSION) TOOLS_BIN=$(TOOLS_BIN) platform/scripts/install-tools.sh
 
-platform-check: tools ## Check that Docker is installed and running (kind, kubectl and helm come from make tools)
-	@command -v docker >/dev/null || { echo "Docker isn't installed: get Docker Desktop from https://www.docker.com/products/docker-desktop/"; exit 1; }
-	@docker info >/dev/null 2>&1 || { echo "Docker isn't running: start Docker Desktop"; exit 1; }
-	@echo "Docker, kind, kubectl and helm are ready."
+platform-check: ## Check that Docker, with Compose v2, is installed and running
+	@command -v docker >/dev/null || { echo "Docker isn't installed: https://docs.docker.com/get-docker/"; exit 1; }
+	@docker info >/dev/null 2>&1 || { echo "Docker isn't running: start it"; exit 1; }
+	@docker compose version >/dev/null 2>&1 || { echo "Docker Compose v2 is missing"; exit 1; }
 
-cluster-up: platform-check ## Create the local kind cluster, sharing data/ with it
-	mkdir -p data
-	@$(KIND) get clusters 2>/dev/null | grep -qx $(CLUSTER) && echo "Cluster $(CLUSTER) already exists." || \
-		sed "s|\$${DATA_DIR}|$(CURDIR)/data|" platform/airflow/kind-cluster.yaml | $(KIND) create cluster --config -
+# --- The runtime: Airflow and Superset with Docker Compose ---------------------------
+# One stack (platform/runtime/compose.yaml), two places:
+#   RUNTIME_MODE=aws    on the VM, where make vm-deploy runs it: the account's
+#                       lake and state, the store on RDS, the VM's role
+#   RUNTIME_MODE=local  CI or a laptop: lake and state in folders under data/,
+#                       the store in the retail-db container (make db-up)
+RUNTIME_MODE ?= local
+RUNTIME_DIR := data/runtime
+COMPOSE = docker compose -f platform/runtime/compose.yaml --env-file $(RUNTIME_DIR)/runtime.env
+AIRFLOW_SERVICES := airflow-apiserver airflow-scheduler airflow-dag-processor
+AIRFLOW_EXEC = $(COMPOSE) exec -T airflow-scheduler airflow
+# Superset gets the pipeline's DuckDB (from uv.lock), to open what dbt writes
+DUCKDB_VERSION := $(shell awk '/^name = "duckdb"$$/ {getline; gsub(/[^0-9.]/, ""); print; exit}' uv.lock)
+# One-off pipeline commands in the Airflow image, with data/ and the BI specs
+BI_DIR := scenarios/01-retail-ecommerce/bi
+PIPELINE_RUN = $(COMPOSE) run --rm --no-deps -v $(CURDIR)/$(BI_DIR):/opt/retail/bi:ro \
+	--entrypoint /opt/pipeline/bin/python airflow-scheduler
+# The dashboards read gold through Athena on AWS, or a DuckDB copy of it locally
+BI_DATABASE_URI = $(if $(filter aws,$(RUNTIME_MODE)),awsathena+rest://@athena.$(AWS_REGION).amazonaws.com:443/$(CATALOG_DATABASE)?work_group=$(ATHENA_WORKGROUP),duckdb:////app/bi/retail.duckdb)
+BI_SCHEMA = $(if $(filter aws,$(RUNTIME_MODE)),$(CATALOG_DATABASE),gold)
 
-cluster-down: ## Delete the kind cluster (your data/ folder is kept)
-	$(KIND) delete cluster --name $(CLUSTER)
+runtime-env:
+	@mkdir -p data/airflow/logs data/bi data/superset
+	@chmod a+rwx data/superset  # Superset runs as its own user
+	@DUCKDB_VERSION=$(DUCKDB_VERSION) AWS_REGION=$(AWS_REGION) \
+		platform/runtime/write-env.sh $(RUNTIME_MODE) $(RUNTIME_DIR)
 
-airflow-image: tools ## Build the Airflow image with the pipeline code and load it into the cluster
-	docker build -f platform/airflow/Dockerfile --build-arg AIRFLOW_VERSION=$(AIRFLOW_VERSION) -t $(AIRFLOW_IMAGE) .
-	$(KIND) load docker-image $(AIRFLOW_IMAGE) --name $(CLUSTER)
+runtime-up: platform-check runtime-env ## Build and start Airflow (RUNTIME_MODE=aws on the VM); the DAG then runs every hour
+	$(COMPOSE) build --quiet airflow-init
+	$(COMPOSE) up --detach --wait $(AIRFLOW_SERVICES)
+	@# locally, tasks reach the store container by name
+	@$(if $(filter local,$(RUNTIME_MODE)),docker network connect retail_default retail-db 2>/dev/null || true)
+	@for i in $$(seq 1 24); do \
+		$(AIRFLOW_EXEC) dags unpause retail_daily >/dev/null 2>&1 && break; \
+		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
+	done
+	@echo "Airflow is up ($(RUNTIME_MODE)) and retail_daily is unpaused. UI: http://localhost:8080 (make runtime-logins)."
 
-# Airflow on the real AWS lake (make airflow-up ON_AWS=1): Airflow signs in with
-# its own `aws login` session, kept in data/aws/, which the cluster already
-# shares. Your ~/.aws stays on your Mac. The session lasts up to 12 hours; when
-# runs start failing with an expired token, run make airflow-aws-login again
-# (no redeploy needed).
-AIRFLOW_AWS_PROFILE ?= portfolio-airflow
-AIRFLOW_AWS_DIR := $(CURDIR)/data/aws
-AIRFLOW_AWS_VALUES := data/airflow/aws-values.yaml
-POD_DATA := /opt/retail/data
+runtime-bi: platform-check runtime-env ## Start Superset with the retail dashboards (after the first run has built the warehouse)
+	@test -s data/warehouse/retail.duckdb || { echo "No warehouse yet: make airflow-trigger airflow-wait first"; exit 1; }
+	$(PIPELINE_RUN) -m retail.bi snapshot --warehouse /opt/retail/data/warehouse/retail.duckdb \
+		--out /opt/retail/data/bi/retail.duckdb
+	$(PIPELINE_RUN) -m retail.bi bundle --bi-dir /opt/retail/bi --snapshot /opt/retail/data/bi/retail.duckdb \
+		--database-uri '$(BI_DATABASE_URI)' --schema $(BI_SCHEMA) --out /opt/retail/data/bi/bundle.zip
+	$(COMPOSE) up --detach --build --wait superset
+	$(COMPOSE) exec -T superset superset db upgrade
+	@$(COMPOSE) exec -T superset sh -c 'superset fab create-admin --username admin --firstname Admin \
+		--lastname Retail --email admin@localhost --password "$$SUPERSET_ADMIN_PASSWORD"' >/dev/null 2>&1 || true
+	$(COMPOSE) exec -T superset superset init
+	$(COMPOSE) exec -T superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
+	@echo "Superset is up: http://localhost:8088 (make runtime-logins), dashboards under 'Retail'."
 
-airflow-aws-login: tools ## Sign Airflow in to AWS (browser); its session lives in data/aws, not ~/.aws
-	mkdir -p $(AIRFLOW_AWS_DIR)/login/cache
-	AWS_CONFIG_FILE=$(AIRFLOW_AWS_DIR)/config AWS_LOGIN_CACHE_DIRECTORY=$(AIRFLOW_AWS_DIR)/login/cache \
-		$(AWS) login --profile $(AIRFLOW_AWS_PROFILE) --region $(AWS_REGION)
-	@AWS_CONFIG_FILE=$(AIRFLOW_AWS_DIR)/config AWS_LOGIN_CACHE_DIRECTORY=$(AIRFLOW_AWS_DIR)/login/cache \
-		$(AWS) sts get-caller-identity --profile $(AIRFLOW_AWS_PROFILE) --query Arn --output text
+runtime-down: ## Stop Airflow and Superset (data/, run history and dashboards are kept)
+	$(COMPOSE) down
 
-# The settings Airflow needs on AWS, added to values.yaml as extra environment
-$(AIRFLOW_AWS_VALUES): FORCE
-	@mkdir -p $(dir $@)
-	@printf '%s\n' \
-		'# Generated by make airflow-up ON_AWS=1' \
-		'extraEnv: |' \
-		'  - {name: RETAIL_LAKE_URL, value: "$(LAKE_URL)"}' \
-		'  - {name: RETAIL_STATE_URL, value: "$(STATE_URL)"}' \
-		'  - {name: RETAIL_CATALOG_DATABASE, value: "$(CATALOG_DATABASE)"}' \
-		'  - {name: AWS_PROFILE, value: "$(AIRFLOW_AWS_PROFILE)"}' \
-		'  - {name: AWS_CONFIG_FILE, value: "$(POD_DATA)/aws/config"}' \
-		'  - {name: AWS_SHARED_CREDENTIALS_FILE, value: "$(POD_DATA)/aws/credentials"}' \
-		'  - {name: AWS_LOGIN_CACHE_DIRECTORY, value: "$(POD_DATA)/aws/login/cache"}' \
-		'  - {name: AWS_DEFAULT_REGION, value: "$(AWS_REGION)"}' > $@
+runtime-ps: ## Show the runtime's containers and their health
+	$(COMPOSE) ps
 
-FORCE:
-
-airflow-up: airflow-image $(if $(ON_AWS),$(AIRFLOW_AWS_VALUES)) ## Deploy (or redeploy) Airflow; ON_AWS=1 runs it on the AWS lake
-	@$(if $(ON_AWS),test -s $(AIRFLOW_AWS_DIR)/config || { echo "Airflow isn't signed in to AWS: run make airflow-aws-login first"; exit 1; })
-	@docker network connect kind retail-db 2>/dev/null || true  # the store, reachable as retail-db
-	@docker network connect kind floci 2>/dev/null || true  # Floci, if running, as floci
-	@# finished setup jobs can't be changed: remove them so this deploy runs them again
-	@$(KUBECTL) delete job --namespace $(AIRFLOW_NS) --ignore-not-found \
-		airflow-run-airflow-migrations airflow-create-user >/dev/null 2>&1 || true
-	$(HELM) repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
-	$(HELM) upgrade --install airflow apache-airflow/airflow --version $(AIRFLOW_CHART_VERSION) \
-		--namespace $(AIRFLOW_NS) --create-namespace -f platform/airflow/values.yaml \
-		$(if $(ON_AWS),-f $(AIRFLOW_AWS_VALUES)) \
-		--set-string images.airflow.tag=$(lastword $(subst :, ,$(AIRFLOW_IMAGE))) \
-		--wait --timeout 15m
-	@echo "Airflow is up$(if $(ON_AWS), on the AWS lake ($(LAKE_URL))). Run 'make airflow-ui' and open http://localhost:8080 (admin / admin)."
-
-airflow-down: ## Remove Airflow from the cluster (the cluster and data/ are kept)
-	$(HELM) uninstall airflow --namespace $(AIRFLOW_NS)
-
-airflow-ui: ## Open the Airflow UI on http://localhost:8080 (keeps running; Ctrl+C to stop)
-	$(KUBECTL) port-forward svc/airflow-api-server 8080:8080 --namespace $(AIRFLOW_NS)
+runtime-logins: ## Show the Airflow and Superset admin logins (generated once, kept in data/runtime)
+	@test -s $(RUNTIME_DIR)/secrets.env || { echo "No runtime yet: make runtime-up"; exit 1; }
+	@echo "Airflow  http://localhost:8080  admin / $$(sed -n 's/^AIRFLOW_ADMIN_PASSWORD=//p' $(RUNTIME_DIR)/secrets.env)"
+	@echo "Superset http://localhost:8088  admin / $$(sed -n 's/^SUPERSET_ADMIN_PASSWORD=//p' $(RUNTIME_DIR)/secrets.env)"
 
 # The run ID of the last `make airflow-trigger`, for `make airflow-wait`
 AIRFLOW_LAST_RUN := data/airflow/last-run-id
 
+airflow-trigger: ## Run the retail pipeline for the next simulated day now
+	@run_id=manual__$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+	$(AIRFLOW_EXEC) dags trigger retail_daily --run-id $$run_id >/dev/null && \
+	mkdir -p $(dir $(AIRFLOW_LAST_RUN)) && echo $$run_id > $(AIRFLOW_LAST_RUN) && echo "Started $$run_id"
+
 airflow-wait: ## Wait for the run the last airflow-trigger started (fails if it fails)
 	@test -s $(AIRFLOW_LAST_RUN) || { echo "No triggered run to wait for: make airflow-trigger"; exit 1; }
-	RUN_ID=$$(cat $(AIRFLOW_LAST_RUN)) KUBECTL=$(KUBECTL) AIRFLOW_NS=$(AIRFLOW_NS) \
-		platform/airflow/scripts/wait-for-run.sh
+	@RUN_ID=$$(cat $(AIRFLOW_LAST_RUN)) AIRFLOW="$(AIRFLOW_EXEC)" platform/airflow/scripts/wait-for-run.sh
 
-airflow-trigger: ## Run the retail pipeline for the next simulated day now
-	@pod=$$($(KUBECTL) get pod --namespace $(AIRFLOW_NS) -l component=scheduler -o name | head -1); \
-	for i in $$(seq 1 24); do \
-		$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- \
-			airflow dags unpause retail_daily >/dev/null 2>&1 && break; \
-		echo "Waiting for Airflow to load the DAG..."; sleep 5; \
-	done; \
-	run_id=manual__$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
-	$(KUBECTL) exec --namespace $(AIRFLOW_NS) $$pod -c scheduler -- \
-		airflow dags trigger retail_daily --run-id $$run_id && \
-	mkdir -p $(dir $(AIRFLOW_LAST_RUN)) && echo $$run_id > $(AIRFLOW_LAST_RUN)
-
-# --- BI prototype: Superset on the gold layer ---------------------------------------
-SUPERSET_VERSION ?= 6.1.0
-BI_DIR := scenarios/01-retail-ecommerce/bi
-BI_DATA := data/bi
-# Superset reads this copy of gold, never the warehouse Airflow rebuilds every hour
-BI_SNAPSHOT := $(BI_DATA)/retail.duckdb
-# With ON_AWS=1 the same dashboards read gold from the lake through Athena, in the
-# retail workgroup (make publish ON_AWS=1 first). Superset signs in with your
-# CLI login: ~/.aws is shared with the container, and boto3 refreshes the
-# short-lived credentials like the CLI does, for up to 12 hours.
-BI_DATABASE_URI = $(if $(ON_AWS),awsathena+rest://@athena.$(AWS_REGION).amazonaws.com:443/$(CATALOG_DATABASE)?work_group=$(ATHENA_WORKGROUP),duckdb:////app/bi/retail.duckdb)
-BI_SCHEMA = $(if $(ON_AWS),$(CATALOG_DATABASE),gold)
-BI_AWS_ARGS = $(if $(ON_AWS),-v $(HOME)/.aws:/aws -e AWS_CONFIG_FILE=/aws/config \
-	-e AWS_SHARED_CREDENTIALS_FILE=/aws/credentials -e AWS_LOGIN_CACHE_DIRECTORY=/aws/login/cache \
-	-e AWS_PROFILE=$(AWS_LOGIN_PROFILE) -e AWS_DEFAULT_REGION=$(AWS_REGION))
-
-bi-snapshot: ## Copy the gold tables into data/bi/retail.duckdb for Superset
-	$(BIN)/python -m retail.bi snapshot --warehouse $(WAREHOUSE_PATH) --out $(BI_SNAPSHOT)
-
-bi-bundle: bi-snapshot ## Generate the Superset dashboards bundle from bi/measures.yml and bi/dashboards.yml
-	$(BIN)/python -m retail.bi bundle --bi-dir $(BI_DIR) --snapshot $(BI_SNAPSHOT) \
-		--database-uri '$(BI_DATABASE_URI)' --schema $(BI_SCHEMA) --out $(BI_DATA)/bundle.zip
-
-bi-image: ## Build the Superset image, with the pipeline's DuckDB version
-	docker build -f platform/superset/Dockerfile --build-arg SUPERSET_VERSION=$(SUPERSET_VERSION) \
-		--build-arg DUCKDB_VERSION=$$($(BIN)/python -c "import duckdb; print(duckdb.__version__)") \
-		-t retail-superset:$(SUPERSET_VERSION) .
-
-bi-up: bi-image bi-bundle ## Start Superset on http://localhost:8088 (admin / admin) with the retail dashboards
-	mkdir -p data/superset && chmod a+rwx data/superset
-	@test -s data/superset/secret_key || $(BIN)/python -c "import secrets; print(secrets.token_urlsafe(42))" > data/superset/secret_key
-	@docker rm -f superset >/dev/null 2>&1 || true
-	docker run -d --name superset -p 127.0.0.1:8088:8088 \
-		-e SUPERSET_SECRET_KEY="$$(cat data/superset/secret_key)" \
-		-v $(CURDIR)/data/superset:/app/superset_home -v $(CURDIR)/$(BI_DATA):/app/bi:ro \
-		$(BI_AWS_ARGS) retail-superset:$(SUPERSET_VERSION)
-	@for i in $$(seq 1 60); do curl -sf http://localhost:8088/health >/dev/null && break; sleep 2; done
-	docker exec superset superset db upgrade
-	@docker exec superset superset fab create-admin --username admin --firstname Admin \
-		--lastname Local --email admin@localhost --password admin || true
-	docker exec superset superset init
-	docker exec superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
-	@echo "Superset is up: http://localhost:8088 (admin / admin), dashboards under 'Retail'$(if $(ON_AWS), reading gold through Athena)."
-
-bi-refresh: bi-bundle ## Refresh the dashboards with the latest gold (Superset keeps running)
-	docker exec superset python /app/bi-tools/import_bundle.py /app/bi/bundle.zip
+airflow-task: ## Run one task of retail_daily on its own, e.g. TASK=build_warehouse (not recorded as a run)
+	@test -n "$(TASK)" || { echo "Which task? make airflow-task TASK=build_warehouse"; exit 1; }
+	$(AIRFLOW_EXEC) tasks test retail_daily $(TASK)
 
 bi-check: ## Run every dashboard chart through Superset and report its result
-	docker exec superset python /app/bi-tools/check_dashboards.py $(BI_CHECK_ARGS)
+	$(COMPOSE) exec -T superset python /app/bi-tools/check_dashboards.py $(BI_CHECK_ARGS)
 
-bi-down: ## Stop Superset (dashboards and users stay in data/superset)
-	docker rm -f superset
+# --- Operating the VM from your machine ------------------------------------------------
+# Commands run on the VM through Systems Manager, as ssm-user, in a clone of this
+# (public) repository; the first one clones it. Needs make aws-login.
+VM_REPO := /srv/portfolio
+VM_REPO_URL ?= https://github.com/AbdiasPC/data-engineering-portfolio.git
+VM_REF ?= main
+
+# CMD reaches the script through the environment, so its quotes stay as typed
+vm-run: export VM_CMD = $(CMD)
+vm-run: ## Run CMD in the repository on the VM, e.g. make vm-run CMD='make runtime-ps'
+	@test -n "$$VM_CMD" || { echo "What to run? make vm-run CMD='make runtime-ps'"; exit 1; }
+	@$(FIND_VM); AWS="$(AWS_ME)" VM_REPO=$(VM_REPO) VM_REPO_URL=$(VM_REPO_URL) \
+		platform/runtime/vm-run.sh $$id "$$VM_CMD"
+
+vm-deploy: ## Check out VM_REF (default main) on the VM and (re)start Airflow and Superset there
+	@$(MAKE) --no-print-directory vm-run CMD='git fetch --quiet origin && git checkout --quiet --detach origin/$(VM_REF) \
+		&& make runtime-up RUNTIME_MODE=aws && { make runtime-bi RUNTIME_MODE=aws || echo "Superset starts after the first run"; }'
+
+vm-logins: ## Show the admin logins for Airflow and Superset on the VM
+	@$(MAKE) --no-print-directory vm-run CMD='make runtime-logins'

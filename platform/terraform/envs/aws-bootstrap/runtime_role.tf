@@ -63,10 +63,11 @@ data "aws_iam_policy_document" "runtime" {
     resources = [local.workgroup]
   }
   statement {
-    # Superset lists databases and tables through Athena
+    # Superset lists databases and tables through Athena; the calls name the
+    # catalog, and the workgroup when one is set
     sid       = "QueryCatalog"
     actions   = ["athena:GetDataCatalog", "athena:ListDatabases", "athena:GetDatabase", "athena:ListTableMetadata", "athena:GetTableMetadata"]
-    resources = [local.athena_catalog]
+    resources = [local.athena_catalog, local.workgroup]
   }
   statement {
     # Find the store database and read the password RDS keeps for it

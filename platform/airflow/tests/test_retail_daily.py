@@ -104,23 +104,57 @@ def test_dbt_is_recorded_whether_the_build_passed_or_not(dag):
     assert dag.get_task("build_warehouse").env["DBT_TARGET_PATH"] == "/tmp/dbt/target"
 
 
-def test_the_deployment_sets_what_the_dag_reads():
-    values = yaml.safe_load((AIRFLOW_DIR / "values.yaml").read_text())
-    env = {item["name"] for item in values["env"]}
+COMPOSE = REPO / "platform/runtime/compose.yaml"
+
+
+def test_the_runtime_sets_what_the_dag_reads():
+    compose = yaml.safe_load(COMPOSE.read_text())
+    scheduler = compose["services"]["airflow-scheduler"]
+    env = scheduler["environment"]
     dag_source = (AIRFLOW_DIR / "dags/retail_daily.py").read_text()
-    for name in ("RETAIL_DATABASE_URL", "RETAIL_DATA_DIR", "RETAIL_SCHEDULE"):
-        assert name in env and name in dag_source
-    assert values["executor"] == "LocalExecutor"
-    assert values["images"]["airflow"]["pullPolicy"] == "Never"  # loaded into kind, not pulled
-    mount = values["volumeMounts"][0]["mountPath"]
-    assert {"name": "RETAIL_DATA_DIR", "value": mount} in values["env"]
+    for name in (
+        "RETAIL_DATABASE_URL", "RETAIL_DATABASE_SECRET_ARN", "RETAIL_DATA_DIR",
+        "RETAIL_SCHEDULE", "RETAIL_LAKE_URL", "RETAIL_STATE_URL",
+    ):  # fmt: skip
+        assert name in env and name in dag_source, name
+    assert "RETAIL_DATABASE_HOST" in env  # read by retail.awscreds database-url
+    assert env["AIRFLOW__CORE__EXECUTOR"] == "LocalExecutor"
+    # the data folder is mounted where the DAG looks for it
+    assert f"../../data:{env['RETAIL_DATA_DIR']}" in scheduler["volumes"]
 
 
-def test_the_cluster_shares_the_data_folder():
-    cluster = yaml.safe_load((AIRFLOW_DIR / "kind-cluster.yaml").read_text())
-    mounts = cluster["nodes"][0]["extraMounts"]
-    values = yaml.safe_load((AIRFLOW_DIR / "values.yaml").read_text())
-    assert mounts[0]["containerPath"] == values["volumes"][0]["hostPath"]["path"]
+def test_the_runtime_listens_on_the_machine_only():
+    compose = yaml.safe_load(COMPOSE.read_text())
+    for name, service in compose["services"].items():
+        for port in service.get("ports", []):
+            assert port.startswith("127.0.0.1:"), (name, port)
+
+
+def test_every_airflow_service_runs_the_same_image():
+    services = yaml.safe_load(COMPOSE.read_text())["services"]
+    airflow = [s for n, s in services.items() if n.startswith("airflow-") and n != "airflow-db"]
+    images = {s["image"] for s in airflow}
+    assert len(images) == 1
+
+
+def test_on_aws_tasks_read_the_store_password_when_they_start(monkeypatch):
+    """RDS rotates the store's password: the two tasks that use the store load
+    the current one from Secrets Manager, and a failed read fails the task."""
+    arn = "arn:aws:secretsmanager:us-east-2:123456789012:secret:rds!db-1"
+    monkeypatch.setenv("RETAIL_DATABASE_SECRET_ARN", arn)
+    bag = DagBag(dag_folder=str(AIRFLOW_DIR / "dags"), include_examples=False)
+    dag = bag.dags["retail_daily"]
+    for task_id in ("replay_day", "extract_store"):
+        command = dag.get_task(task_id).bash_command
+        assert command.startswith(
+            'RETAIL_DATABASE_URL="$(/opt/pipeline/bin/python -m retail.awscreds database-url)"'
+            " && export RETAIL_DATABASE_URL && "
+        ), task_id
+    assert "retail.awscreds" not in dag.get_task("load_bronze").bash_command
+
+
+def test_a_local_store_url_is_used_as_is(dag):
+    assert "retail.awscreds" not in dag.get_task("extract_store").bash_command
 
 
 def test_the_lake_and_state_default_to_folders(dag):

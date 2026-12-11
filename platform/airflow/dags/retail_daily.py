@@ -35,7 +35,7 @@ watermark only after its raw manifest; bronze loads each landed run once;
 dbt rebuilds tables from bronze; publishing overwrites each table's one file.
 
 The paths and connection come from environment variables, so the same DAG
-runs in the kind cluster and in local tests.
+runs on the runtime VM (platform/runtime), in CI and in local tests.
 """
 
 import os
@@ -71,6 +71,16 @@ DBT_TARGET = "/tmp/dbt/target"  # dbt's build artifacts, not in the (read-only) 
 # The connection string is read by the shell at run time, never rendered into
 # the task's command, so the password doesn't show up in the Airflow UI.
 DB = '"$RETAIL_DATABASE_URL"'
+# On AWS the store's password is kept by RDS in Secrets Manager, which rotates
+# it: the tasks that use the store read the current one when they start. (A
+# plain assignment, not `export X=$(...)`, so a failed read fails the task.)
+STORE_SECRET = os.environ.get("RETAIL_DATABASE_SECRET_ARN")
+LOAD_STORE_URL = (
+    f'RETAIL_DATABASE_URL="$({BIN}/python -m retail.awscreds database-url)"'
+    " && export RETAIL_DATABASE_URL && "
+    if STORE_SECRET
+    else ""
+)
 
 with DAG(
     dag_id="retail_daily",
@@ -86,7 +96,7 @@ with DAG(
     replay_day = BashOperator(
         task_id="replay_day",
         bash_command=(
-            f"{BIN}/python -m retail.replay --days 1"
+            f"{LOAD_STORE_URL}{BIN}/python -m retail.replay --days 1"
             f" --olist-dir {DATA}/olist --ledger-dir {DATA}/ledger --database-url {DB}"
             f" --clickstream-lake {LAKE_URL} --clickstream-scale {SCALE}"
             f" --finished-exit-code {FINISHED}"
@@ -102,7 +112,7 @@ with DAG(
     extract_store = BashOperator(
         task_id="extract_store",
         bash_command=(
-            f"{BIN}/python -m retail.extract --database-url {DB}"
+            f"{LOAD_STORE_URL}{BIN}/python -m retail.extract --database-url {DB}"
             f" --lake {LAKE_URL} --state {STATE_URL}"
         ),
     )

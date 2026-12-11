@@ -1,4 +1,4 @@
-# The retail dashboards, written as a short spec. `make bi-up` turns this file
+# The retail dashboards, written as a short spec. `make runtime-bi` turns this file
 # and measures.yml into a Superset import bundle; the same spec is the blueprint
 # for rebuilding the dashboards in QuickSight.
 #

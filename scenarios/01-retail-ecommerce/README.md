@@ -26,16 +26,17 @@ Every layer lives in one lake, a folder locally or an S3 bucket on AWS:
 | **gold** | `gold/<table>/<table>.parquet` | Star schema and BI tables | dbt, then `publish` |
 
 ```
-                    local (laptop / CI)                              AWS (us-east-2)
- Postgres store ──▶ extract ─────────────────────────────────▶ S3 raw/rds/ (JSON Lines)     watermarks in DynamoDB
- web events     ──▶ replay ──────────────────────────────────▶ S3 raw/clickstream/
-                    load-bronze, compact  ◀── raw ── ▶ bronze ▶ S3 bronze/ (Parquet)
-                    dbt on DuckDB: silver, gold  ◀──────────── reads bronze over S3
-                           └── publish ──────────────────────▶ S3 silver/, gold/ (Parquet) + Glue catalog
-                    Superset dashboards ──── SQL ────────────▶ Athena (workgroup with a scan limit)
+                    VM retail-runtime (EC2, Docker Compose)              AWS services (us-east-2)
+ RDS Postgres store ─▶ extract ─────────────────────────────────▶ S3 raw/rds/ (JSON Lines)     watermarks in DynamoDB
+ web events         ─▶ replay ──────────────────────────────────▶ S3 raw/clickstream/
+                       load-bronze, compact  ◀── raw ── ▶ bronze ▶ S3 bronze/ (Parquet)
+                       dbt on DuckDB: silver, gold  ◀──────────── reads bronze over S3
+                              └── publish ──────────────────────▶ S3 silver/, gold/ (Parquet) + Glue catalog
+                       Superset dashboards ──── SQL ────────────▶ Athena (workgroup with a scan limit)
+                       Airflow runs every step above, every hour
 ```
 
-dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the laptop loses no data. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS data resources come from Terraform (only the account's MFA and budget were set up by hand); Airflow runs the same steps on a schedule.
+dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on every run, so the lake is the source of truth: losing the VM loses no data. The same code also runs on a folder lake, on a laptop and in CI. On AWS, every layer is registered in the Glue catalog, so Athena can query raw, bronze, silver and gold. Raw and bronze tables get one partition per finished run. All AWS resources come from Terraform (only the account's MFA and budget were set up by hand); the [runtime](../../platform/runtime/) on the VM runs Airflow and Superset.
 
 ## Progress
 
@@ -51,7 +52,7 @@ dbt computes silver and gold in a DuckDB file that is rebuilt from bronze on eve
 | Clickstream compaction (`compact.py`) | Raw JSON events into one typed Parquet file per arrival day, with quarantine for bad lines | Done |
 | Silver layer (`dbt/models/silver`) | dbt on DuckDB: latest version of every store row, deduplicated events, sessions | Done |
 | Gold layer (`dbt/models/gold`) | Star schema: facts, dimensions, SCD2 products, delivery snapshot, daily aggregates for BI | Done |
-| Orchestration ([`platform/airflow`](../../platform/airflow/)) | Airflow on a local kind cluster runs the daily pipeline, one simulated day per run | Done |
+| Orchestration ([`platform/airflow`](../../platform/airflow/), [`platform/runtime`](../../platform/runtime/)) | Airflow on Docker Compose, on an AWS VM, runs the daily pipeline every hour, one simulated day per run; CI runs the same stack | Done |
 | Local AWS (Floci) and Terraform ([`platform/terraform`](../../platform/terraform/)) | Lake and extraction state on emulated S3 and DynamoDB, created by Terraform; the pipeline runs on them with `FLOCI=1` | Done |
 | BI prototype ([`bi/`](bi/)) | Five Superset dashboards on gold, generated from a shared measures file that also holds the QuickSight formulas | Done |
 | Operations monitor (`ops.py`, [below](#data-operations-monitor)) | Every hop between layers recorded as a step; rolled up into one row per execution and table, with failures failing the run. In the lake and the Glue catalog | Done |
@@ -283,7 +284,9 @@ The local build proved the pipeline and the numbers. This window answers a diffe
 | Tables in the catalog | Every layer: `raw_*` and `bronze_*` per source (one partition per finished run), and 26 silver and gold tables, columns read from the data each run | The pipeline (`make publish`) |
 | SQL engine | Athena workgroup `retail`: 1 GB scan limit per query, results expire after 7 days | Terraform |
 | Terraform's own state | S3 bucket, versioned, with a lock file | Terraform (bootstrap, once) |
-| Dashboards | Superset (Docker, on the laptop), reading gold through Athena | `make bi-up ON_AWS=1` |
+| Store database | RDS PostgreSQL 16, private, reachable from the VM only; the password is kept and rotated by RDS in Secrets Manager | Terraform |
+| Orchestration | Airflow 3 on Docker Compose on an EC2 VM with no inbound port, reached through Systems Manager; credentials from the VM's role | Terraform, then `make vm-deploy` |
+| Dashboards | Superset on the same VM, reading gold through Athena | `make vm-deploy` |
 
 ### Results: the cloud gives the same numbers
 
@@ -357,13 +360,14 @@ Running every step on a real account surfaced problems that tests and the emulat
 Needs an AWS account (the "Sign up for AWS (new)" kind) and Docker. Everything else installs into the repository.
 
 1. Turn on MFA for the AWS Builder ID, and create a monthly budget with email alerts.
-2. `make tools`: Terraform and the AWS CLI, pinned and signature-checked.
+2. `make tools`: Terraform, the AWS CLI and its Session Manager plugin, pinned and signature-checked.
 3. `make aws-login`: browser sign-in; checks the account and identity.
-4. `make aws-bootstrap`, once: the state bucket.
-5. `make aws-plan`, then `make aws-apply`: the lake, table, catalog and Athena workgroup.
-6. `make ingest ON_AWS=1` and `make transform ON_AWS=1`: the pipeline on the real lake.
-7. `make publish ON_AWS=1` and `make athena-check ON_AWS=1`: gold in the catalog, checked by Athena.
-8. `make bi-up ON_AWS=1` and `make bi-check`: the dashboards through Athena.
-9. `make aws-destroy` removes everything, data included, after two confirmations.
+4. `make aws-bootstrap`, once: the state bucket, the CI roles and the VM's role.
+5. `make aws-plan`, then `make aws-apply`: the lake, table, catalogs, Athena workgroup, the VM and the store database. (CI does this step after a reviewed merge.)
+6. `make vm-deploy`: Airflow and Superset on the VM. The DAG runs every hour from then on.
+7. `make vm-airflow-ui`, `make vm-superset` and `make vm-logins`: the two UIs, through Systems Manager.
+8. `make project-pause` and `make project-resume` stop and start the VM and the database; `make aws-destroy` removes everything, data included, after two confirmations.
+
+The store was loaded once into RDS from the laptop's store (`pg_dump`, then `pg_restore` on the VM), with the Olist files and the replay's ledger copied to the VM next to it. Restarting the replay from scratch on AWS isn't automated.
 
 Details are in [`platform/terraform`](../../platform/terraform/README.md) and [`bi/`](bi/README.md).
