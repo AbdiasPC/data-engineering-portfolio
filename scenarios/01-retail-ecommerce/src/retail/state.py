@@ -15,6 +15,8 @@ The contract:
    the lock, but only if this run still owns it.
 3. ``release(table, run_id)`` frees the lock without moving the watermark,
    for runs that failed.
+4. ``forget(table)`` drops the watermark and any lock, so the next run reads
+   the table from the start (``retail.restart``).
 
 Locks expire, so a crashed run can't block a table forever. Nothing has to
 be created by hand: ``open_state`` creates the folder or the DynamoDB table on
@@ -54,6 +56,8 @@ class WatermarkState(Protocol):
     def release(self, table: str, run_id: str) -> None: ...
 
     def get(self, table: str) -> dict: ...
+
+    def forget(self, table: str) -> None: ...
 
 
 def _now() -> datetime:
@@ -112,6 +116,9 @@ class LocalState:
     def get(self, table: str) -> dict:
         path = self.root / f"{table}.json"
         return json.loads(path.read_text()) if path.exists() else {"table": table}
+
+    def forget(self, table: str) -> None:
+        (self.root / f"{table}.json").unlink(missing_ok=True)
 
 
 class DynamoState:
@@ -205,6 +212,9 @@ class DynamoState:
             TableName=self.table_name, Key={"source_table": {"S": table}}
         ).get("Item", {})
         return {k: next(iter(v.values())) for k, v in item.items()}
+
+    def forget(self, table: str) -> None:
+        self.client.delete_item(TableName=self.table_name, Key={"source_table": {"S": table}})
 
 
 def open_state(url: str, create: bool = False) -> WatermarkState:

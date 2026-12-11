@@ -368,6 +368,6 @@ Needs an AWS account (the "Sign up for AWS (new)" kind) and Docker. Everything e
 7. `make vm-airflow-ui`, `make vm-superset` and `make vm-logins`: the two UIs, through Systems Manager.
 8. `make project-pause` and `make project-resume` stop and start the VM and the database; `make aws-destroy` removes everything, data included, after two confirmations.
 
-The store was loaded once into RDS from the laptop's store (`pg_dump`, then `pg_restore` on the VM), with the Olist files and the replay's ledger copied to the VM next to it. Restarting the replay from scratch on AWS isn't automated.
+The store was loaded once into RDS from the laptop's store (`pg_dump`, then `pg_restore` on the VM), with the Olist files and the replay's ledger copied to the VM next to it. `make vm-replay-restart` starts it over from day 1 with a new window: it empties the lake (except the run history), the watermarks and the Glue tables, and backfills the store again ([details](../../platform/runtime/README.md#starting-the-replay-over)).
 
 Details are in [`platform/terraform`](../../platform/terraform/README.md) and [`bi/`](bi/README.md).

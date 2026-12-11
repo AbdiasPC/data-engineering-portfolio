@@ -106,6 +106,15 @@ jobs:
           SUPERSET_ADMIN_PASSWORD="$(sed -n 's/^SUPERSET_ADMIN_PASSWORD=//p' data/runtime/secrets.env)" \
             python platform/superset/check_ui.py --out data/bi/screenshots
 
+      - name: Start the replay over, then run day 1 again
+        run: |
+          make runtime-replay-restart CONFIRM=yes REPLAY_DAYS=3
+          # only the run history is left in the lake, and no warehouse
+          test "$(ls data/lake)" = ops
+          test ! -e data/warehouse/retail.duckdb
+          make airflow-trigger
+          make airflow-wait
+
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v7
