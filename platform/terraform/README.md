@@ -8,6 +8,7 @@ platform/terraform/
 ├── modules/retail_analytics/  # Athena workgroup and results bucket (AWS only)
 ├── modules/data_ops/      # monitoring catalog shared by every project
 ├── modules/retail_runtime/  # the VM and the store database on RDS (AWS only)
+├── modules/retail_alerts/   # alert emails: an SNS topic and an alarm (AWS only)
 └── envs/
     ├── local/             # that module on Floci, the AWS emulator on your machine
     ├── aws-bootstrap/     # once: state bucket, CI roles, the VM's role
@@ -117,8 +118,10 @@ The pipeline's runtime lives on the account too, from the `retail_runtime` modul
 | Security group | `retail-runtime-vm` | **No inbound rule.** Outbound only, for packages, images and AWS APIs. |
 | RDS PostgreSQL 16 | `retail-runtime-store` | `db.t4g.micro`, 20 GB encrypted gp3, not public, in the VM's zone. The password is created by RDS and kept in Secrets Manager; it's never in Terraform's state. Deletion protection, a final snapshot, 1 day of backups. |
 | Security group | `retail-runtime-db` | PostgreSQL (5432) from the VM's security group only. |
+| SNS topic | `retail-alerts` | Alert emails, from the `retail_alerts` module. Subscribers are added with `make alerts-subscribe EMAIL=…`, not in code, so no address is in this public repository. |
+| CloudWatch alarm | `retail-pipeline-quiet` | Fires when `Retail/SuccessfulRuns` (one per run without a failed task) is empty for 3 hours in a row, and emails the topic; emails again when runs are back. Missing data counts as breaching: a silent pipeline sends nothing. |
 
-The VM's IAM role, `retail-runtime`, is in `envs/aws-bootstrap` (`runtime_role.tf`), like the CI roles, so CI can attach it but never change it. It allows exactly what the pipeline and Superset do: read and write the lake and the Athena results, the `etl_control` watermarks, the tables in `retail_lake` and `data_ops`, queries in the `retail` workgroup, and reading the store's password. It also has Systems Manager's core policy, which is how people reach the VM. Containers get the role's credentials from the instance metadata service, rotated by AWS: no login, no keys, and no 12-hour expiry.
+The VM's IAM role, `retail-runtime`, is in `envs/aws-bootstrap` (`runtime_role.tf`), like the CI roles, so CI can attach it but never change it. It allows exactly what the pipeline and Superset do: read and write the lake and the Athena results, the `etl_control` watermarks, the tables in `retail_lake` and `data_ops`, queries in the `retail` workgroup, and reading the store's password, publishing to the alerts topic, and writing metrics in the `Retail` namespace only. It also has Systems Manager's core policy, which is how people reach the VM. Containers get the role's credentials from the instance metadata service, rotated by AWS: no login, no keys, and no 12-hour expiry.
 
 There's no SSH and no open port. Every session goes through **Systems Manager** with your CLI login (`make aws-login`); `make tools` installs the Session Manager plugin (pinned; on macOS the binary must be signed by Amazon's Apple team).
 
@@ -128,10 +131,10 @@ There's no SSH and no open port. Every session goes through **Systems Manager** 
 | `make vm-airflow-ui` | Forwards the VM's Airflow to http://localhost:8080 until Ctrl+C. |
 | `make vm-superset` | Forwards the VM's Superset to http://localhost:8088 until Ctrl+C. |
 | `make project-status` | Whether the VM and the database are running. |
-| `make project-pause` | Stops the VM, then the database. Compute stops being charged; the disks and database storage still are, about $5 a month. AWS starts a stopped database again after 7 days, so run it again by then. |
-| `make project-resume` | Starts the database, waits for it, then starts the VM. |
+| `make project-pause` | Turns the alarm's actions off, then stops the VM and the database. Compute stops being charged; the disks and database storage still are, about $5 a month. AWS starts a stopped database again after 7 days, so run it again by then. |
+| `make project-resume` | Starts the database, waits for it, starts the VM, then turns the alarm back on. |
 
-Running all month costs about $82, paid from the account's credits: the VM about $62, the database about $14 with storage, the VM's disk $2.40, its public IPv4 address $3.65 and the password secret $0.40. A NAT gateway instead of the public address would add about $33; the security group already lets nothing in. The account's monthly budget is $90, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
+Running all month costs about $82, paid from the account's credits: the VM about $62, the database about $14 with storage, the VM's disk $2.40, its public IPv4 address $3.65 and the password secret $0.40. The alerts (one alarm, one custom metric, a few emails) are within CloudWatch's and SNS's free tier. A NAT gateway instead of the public address would add about $33; the security group already lets nothing in. The account's monthly budget is $90, with alerts at 50% and 100% of actual spend and when the forecast passes 100%.
 
 The state lock is a file next to the state (`use_lockfile`), so no DynamoDB lock table is needed. The AWS CLI itself comes from `make tools`, pinned and signature-checked like the other tools, and is installed inside the repository.
 

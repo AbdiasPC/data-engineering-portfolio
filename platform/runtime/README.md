@@ -38,7 +38,11 @@ Sign in first with `make aws-login` (and `make tools` once, for the Session Mana
 | `make vm-deploy` | Checks out `main` on the VM (or `VM_REF=<branch>`) and rebuilds and restarts Airflow and Superset. |
 | `make vm-run CMD='…'` | Runs any command in the repository on the VM, e.g. `CMD='make runtime-ps'` or `CMD='make airflow-trigger airflow-wait'`. |
 | `make vm-shell` | A shell on the VM (as `ssm-user`; the repository is in `/srv/portfolio`). |
-| `make project-status` / `project-pause` / `project-resume` | See, stop or start the VM and the database. Everything restarts by itself on resume. |
+| `make project-status` / `project-pause` / `project-resume` | See, stop or start the VM and the database. Everything restarts by itself on resume. Pausing silences the alarm below; resuming turns it back on. |
+| `make alerts-subscribe EMAIL=…` | Sends the alerts to an address, after you click the confirmation link AWS emails. The address isn't stored in the repository. |
+| `make alerts-status` | The alarm's state and the confirmed addresses. |
+
+You get an email when a run fails (from its `fail_if_a_task_failed` task), and when no run has succeeded for 3 hours (CloudWatch alarm `retail-pipeline-quiet`, fed by each good run's `heartbeat` task), which covers a stuck scheduler, Airflow down or the VM stopped. The alarm emails again when runs are back.
 
 The DAG runs every hour. Each run moves the simulation one day forward; once the replay window is over, runs are skipped (see [the DAG](../airflow/)).
 

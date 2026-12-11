@@ -76,6 +76,11 @@ module "retail_runtime" {
   allow_destroy         = var.allow_destroy
 }
 
+# Email when a run fails, and when no run has succeeded for three hours
+module "retail_alerts" {
+  source = "../../modules/retail_alerts"
+}
+
 output "lake_url" {
   value = module.retail_data.lake_url
 }
@@ -114,4 +119,8 @@ output "store_db_endpoint" {
 
 output "store_db_secret_arn" {
   value = module.retail_runtime.db_secret_arn
+}
+
+output "alerts_topic_arn" {
+  value = module.retail_alerts.topic_arn
 }

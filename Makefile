@@ -67,7 +67,7 @@ AWS_STATE_BUCKET ?=
 .PHONY: infra-up infra-plan infra-destroy infra-check
 .PHONY: aws-login aws-logout aws-whoami aws-bootstrap aws-init aws-plan aws-apply aws-destroy
 .PHONY: vm-shell vm-airflow-ui vm-superset project-status project-pause project-resume
-.PHONY: vm-run vm-deploy vm-logins
+.PHONY: vm-run vm-deploy vm-logins alerts-subscribe alerts-status
 .PHONY: bi-check
 .PHONY: tools test-dags platform-check runtime-env runtime-up runtime-bi runtime-down runtime-ps runtime-logins
 .PHONY: airflow-trigger airflow-wait airflow-task
@@ -280,6 +280,9 @@ STORE_DB := $(RUNTIME_NAME)-store
 AWS_ME = $(AWS) --profile $(AWS_LOGIN_PROFILE) --region $(AWS_REGION)
 VM_ID = $(AWS_ME) ec2 describe-instances --output text --query 'Reservations[0].Instances[0].InstanceId' \
 	--filters Name=tag:Name,Values=$(RUNTIME_NAME) Name=instance-state-name,Values=pending,running,stopping,stopped
+# The alerts (module retail_alerts): an SNS topic and an alarm for a quiet pipeline
+ALERTS_ALARM := retail-pipeline-quiet
+ALERTS_TOPIC = arn:aws:sns:$(AWS_REGION):$$($(AWS_ME) sts get-caller-identity --query Account --output text):retail-alerts
 # Sets id to the VM's instance ID, or stops the recipe if there's no VM
 FIND_VM = id=$$($(VM_ID)) && [ -n "$$id" ] && [ "$$id" != None ] || { \
 	echo "No $(RUNTIME_NAME) VM (signed in? make aws-login; created? make aws-apply)"; exit 1; }
@@ -308,6 +311,8 @@ project-status: ## Show whether the VM and the store database are running
 # and the database storage still are (about $$5 a month). AWS starts a stopped
 # database again after 7 days, so run project-pause again by then.
 project-pause: ## Stop the VM and the store database (pipeline and dashboards pause; data is kept)
+	@echo "Silencing the alarm for a quiet pipeline while paused..."; \
+	$(AWS_ME) cloudwatch disable-alarm-actions --alarm-names $(ALERTS_ALARM)
 	@$(FIND_VM); echo "Stopping the VM $$id..."; \
 	$(AWS_ME) ec2 stop-instances --instance-ids $$id >/dev/null && \
 	$(AWS_ME) ec2 wait instance-stopped --instance-ids $$id
@@ -329,6 +334,21 @@ project-resume: ## Start the store database, then the VM (Airflow and Superset s
 	@$(FIND_VM); echo "Starting the VM $$id..."; \
 	$(AWS_ME) ec2 start-instances --instance-ids $$id >/dev/null && \
 	$(AWS_ME) ec2 wait instance-running --instance-ids $$id && echo "Running."
+	@$(AWS_ME) cloudwatch enable-alarm-actions --alarm-names $(ALERTS_ALARM) && echo "Alerts on."
+
+# The address isn't stored in the repository (it is public). AWS emails a
+# confirmation link; nothing is sent there until it is clicked.
+alerts-subscribe: ## Email the alerts to EMAIL=you@example.com (then confirm the link AWS sends)
+	@test -n "$(EMAIL)" || { echo "Usage: make alerts-subscribe EMAIL=you@example.com"; exit 1; }
+	@$(AWS_ME) sns subscribe --topic-arn "$(ALERTS_TOPIC)" --protocol email \
+		--notification-endpoint "$(EMAIL)" --output text --query SubscriptionArn >/dev/null && \
+	echo "Check $(EMAIL) for the email from AWS Notifications and click Confirm subscription."
+
+alerts-status: ## Show the alarm's state and who the alerts go to
+	@$(AWS_ME) cloudwatch describe-alarms --alarm-names $(ALERTS_ALARM) --output text \
+		--query 'MetricAlarms[0].[StateValue,ActionsEnabled,StateReason]'
+	@$(AWS_ME) sns list-subscriptions-by-topic --topic-arn "$(ALERTS_TOPIC)" --output text \
+		--query 'Subscriptions[].[Endpoint,SubscriptionArn]'
 
 test-dags: ## Check the Airflow DAGs in their own virtualenv (Airflow pinned with its constraints)
 	$(UV) venv -q --allow-existing --python 3.12 $(AIRFLOW_VENV)

@@ -45,6 +45,9 @@ x-airflow: &airflow
     RETAIL_DATABASE_URL: ${RETAIL_DATABASE_URL:-}
     RETAIL_DATABASE_HOST: ${RETAIL_DATABASE_HOST:-}
     RETAIL_DATABASE_SECRET_ARN: ${RETAIL_DATABASE_SECRET_ARN:-}
+    # Alerts (retail.alerts): set on AWS only; empty means print, don't send
+    RETAIL_ALERTS_TOPIC_ARN: ${RETAIL_ALERTS_TOPIC_ARN:-}
+    RETAIL_METRICS_NAMESPACE: ${RETAIL_METRICS_NAMESPACE:-}
     # On AWS, credentials come from the VM's role through the instance
     # metadata service (hop limit 2 lets containers reach it): no keys here.
     AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-2}
