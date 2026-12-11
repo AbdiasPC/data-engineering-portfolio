@@ -273,7 +273,7 @@ Every check the pipeline runs lands in `retail_test_results`, with the same exec
 | Kind | Where it runs | What it checks |
 |---|---|---|
 | `dbt_test` | `build_warehouse` | Every dbt test of the build, with its type (`unique`, `not_null`, `relationships`, `accepted_values`, or `singular` for the SQL tests in `dbt/tests`), the column, its severity and the number of failing rows |
-| `freshness` | `check_quality` | Each gold table reaches the last simulated day in the ledger. Facts and BI tables are errors; sessions and the funnel are warnings, since a day can have no web traffic |
+| `freshness` | `check_quality` | Each gold table reaches the last day the ledger has something for it: a new order (order tables), an order with items (sales tables), a web session (sessions and funnel). Not simply the last simulated day, since a day can be quiet. Order and sales tables are errors; sessions and the funnel are warnings, since web events can arrive a day late |
 | `reconciliation` | `check_quality` | Gold against the truth ledger for that day: new orders, GMV (sum of item prices) and payments, to the cent |
 
 - **Errors stop publishing.** `check_quality` runs between `build_warehouse` and `publish_silver_gold` and fails if any error-level check fails, so the lake never gets a gold that's late or disagrees with the ledger. Warnings are recorded, and the run goes on.

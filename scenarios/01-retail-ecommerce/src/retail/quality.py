@@ -1,14 +1,17 @@
 """Data quality checks after the build: is gold fresh, and does it match the truth?
 
 dbt's tests check that the warehouse is internally consistent. These two
-kinds check it against the outside world, for the simulated day the replay
-just applied (the latest day in the truth ledger):
+kinds check it against the outside world, the truth ledger the simulator
+writes as it replays:
 
-* **freshness**: each gold table's latest date has reached that day, so a
-  table that silently stopped moving fails the run;
-* **reconciliation**: the day's orders, GMV and payments in gold equal what
-  the simulator recorded as really happening, to the cent. Faults in the
-  pipeline (a lost extract, a duplicated row) show up here, not only in tests.
+* **freshness**: each gold table's latest date has reached the last day the
+  ledger has something for it (a new order, an order with items, a web
+  session), so a table that silently stopped moving fails the run. Not the
+  last replayed day: a day can be quiet, and an empty day isn't a late table;
+* **reconciliation**: for the day the replay just applied (the latest day in
+  the ledger), orders, GMV and payments in gold equal what the simulator
+  recorded as really happening, to the cent. Faults in the pipeline (a lost
+  extract, a duplicated row) show up here, not only in tests.
 
 Every check is written to the data quality table (``retail_test_results`` in
 ``data_ops``, see ``retail.ops``), passing or not. A failed error-severity check
@@ -34,6 +37,7 @@ from retail import ops
 from retail.lake import open_store
 
 SCENARIO = "retail"  # the store's scenario in the truth ledger
+CLICKSTREAM = "retail-clickstream"  # the website's
 
 
 @dataclass(frozen=True)
@@ -41,20 +45,23 @@ class Freshness:
     schema: str
     table: str
     day: str  # SQL for the row's date
+    source: str  # what in the ledger moves it: orders, items or sessions
     severity: str = "error"
 
 
-# Order tables move with every replayed day. Sessions too, but web events can
-# arrive a day late by design, so a quiet funnel only warns.
+# Order tables move with every day that has a new order (sales tables, with
+# one that has items). Sessions too, but web events can arrive a day late by
+# design, so a quiet funnel only warns.
 FRESHNESS = (
-    Freshness("gold", "fact_order_items", "cast(purchased_at as date)"),
-    Freshness("gold", "fact_order_fulfillment", "cast(purchased_at as date)"),
-    Freshness("gold", "bi_orders", "purchase_date"),
-    Freshness("gold", "bi_sales_daily", "full_date"),
-    Freshness("gold", "agg_daily_sales", "full_date"),
-    Freshness("gold", "fact_sessions", "cast(started_at as date)", "warn"),
-    Freshness("gold", "bi_funnel_daily", "full_date", "warn"),
+    Freshness("gold", "fact_order_items", "cast(purchased_at as date)", "items"),
+    Freshness("gold", "fact_order_fulfillment", "cast(purchased_at as date)", "orders"),
+    Freshness("gold", "bi_orders", "purchase_date", "orders"),
+    Freshness("gold", "bi_sales_daily", "full_date", "items"),
+    Freshness("gold", "agg_daily_sales", "full_date", "items"),
+    Freshness("gold", "fact_sessions", "cast(started_at as date)", "sessions", "warn"),
+    Freshness("gold", "bi_funnel_daily", "full_date", "sessions", "warn"),
 )
+SOURCES = {"orders": "new order", "items": "sale", "sessions": "web session"}
 
 
 def _now() -> datetime:
@@ -68,14 +75,53 @@ def latest_day(ledger_dir: Path) -> date | None:
     return date.fromisoformat(days[-1]) if days else None
 
 
-def freshness(con: duckdb.DuckDBPyConnection, day: date) -> list[ops.Check]:
+def _new_orders(ledger, day: date) -> set[str]:
+    return {o["order_id"] for o in ledger.truth(SCENARIO, day, "orders")
+            if o["purchased_at"][:10] == day.isoformat()}  # fmt: skip
+
+
+def expected_days(ledger_dir: Path) -> dict[str, date | None]:
+    """The last day the ledger has a new order, a sale and a web session on.
+
+    Walks back from the latest day, so it reads a few days, not the history.
+    """
+    from desim.ledger import TruthLedger
+
+    ledger = TruthLedger(ledger_dir)
+
+    def last(scenario: str, has) -> date | None:
+        return next((d for d in reversed(ledger.days(scenario)) if has(d)), None)
+
+    def sold(day: date) -> bool:
+        new = _new_orders(ledger, day)
+        return any(i["order_id"] in new for i in ledger.truth(SCENARIO, day, "order_items"))
+
+    def browsed(day: date) -> bool:
+        return any(s["started_at"][:10] == day.isoformat()
+                   for s in ledger.truth(CLICKSTREAM, day, "sessions"))  # fmt: skip
+
+    return {
+        "orders": last(SCENARIO, lambda d: bool(_new_orders(ledger, d))),
+        "items": last(SCENARIO, sold),
+        "sessions": last(CLICKSTREAM, browsed),
+    }
+
+
+def freshness(con: duckdb.DuckDBPyConnection, expected: dict[str, date | None]) -> list[ops.Check]:
+    """Each gold table against the last day the ledger has something for it."""
     checks = []
     for item in FRESHNESS:
         target = (item.schema, item.schema, item.table)
+        day, what = expected.get(item.source), SOURCES[item.source]
         started = _now()
         check = ops.Check("freshness", f"freshness_{item.table}", target, "pass",
-                          severity=item.severity, expected=f">= {day}", checked_day=day,
-                          started_at=started)  # fmt: skip
+                          severity=item.severity, checked_day=day, started_at=started,
+                          expected=f">= {day}" if day else None)  # fmt: skip
+        if day is None:
+            check.status, check.message = "skipped", f"no {what} in the ledger yet"
+            check.ended_at = _now()
+            checks.append(check)
+            continue
         try:
             latest = con.execute(f"SELECT max({item.day}) FROM {item.schema}.{item.table}")
             observed = latest.fetchone()[0]
@@ -84,9 +130,13 @@ def freshness(con: duckdb.DuckDBPyConnection, day: date) -> list[ops.Check]:
         else:
             check.observed = str(observed)
             if observed is None or observed < day:
-                behind = "no rows" if observed is None else f"{(day - observed).days} day(s) behind"
+                behind = (
+                    "has no rows"
+                    if observed is None
+                    else f"is {(day - observed).days} day(s) behind"
+                )
                 check.status = "fail" if item.severity == "error" else "warn"
-                check.message = f"{item.table} is {behind} the replay ({day})"
+                check.message = f"{item.table} {behind} the ledger's last {what} ({day})"
         check.ended_at = _now()
         checks.append(check)
     return checks
@@ -97,8 +147,7 @@ def _truth(ledger_dir: Path, day: date) -> dict[str, object]:
     from desim.ledger import TruthLedger
 
     ledger = TruthLedger(ledger_dir)
-    new = {o["order_id"] for o in ledger.truth(SCENARIO, day, "orders")
-           if o["purchased_at"][:10] == day.isoformat()}  # fmt: skip
+    new = _new_orders(ledger, day)
     gmv = sum((Decimal(i["price"]) for i in ledger.truth(SCENARIO, day, "order_items")
                if i["order_id"] in new), Decimal(0))  # fmt: skip
     paid = sum((Decimal(p["amount"]) for p in ledger.truth(SCENARIO, day, "payments")
@@ -147,7 +196,7 @@ def run(warehouse: Path, ledger_dir: Path) -> list[ops.Check]:
         return [ops.Check(kind, kind, ops.WILDCARD, "skipped", message=why)
                 for kind in ("freshness", "reconciliation")]  # fmt: skip
     with duckdb.connect(str(warehouse), read_only=True) as con:
-        return freshness(con, day) + reconciliation(con, ledger_dir, day)
+        return freshness(con, expected_days(ledger_dir)) + reconciliation(con, ledger_dir, day)
 
 
 def main(argv: list[str] | None = None) -> None:

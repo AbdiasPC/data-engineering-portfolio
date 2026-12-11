@@ -28,6 +28,9 @@ def ledger(tmp_path):
         ],
         "payments": [{"order_id": "a", "amount": "18.10"}, {"order_id": "b", "amount": "24.00"}],
     })  # fmt: skip
+    TruthLedger(root).write_day("retail-clickstream", DAY, {
+        "sessions": [{"session_id": "s1", "started_at": "2026-09-11T08:00:00"}],
+    })  # fmt: skip
     return root
 
 
@@ -79,7 +82,7 @@ def test_a_table_that_stopped_moving_fails_freshness(tmp_path, ledger):
     stale = warehouse(tmp_path / "w.duckdb", GOOD, latest=date(2026, 9, 9))
     failed = [c for c in quality.run(stale, ledger) if c.failed]
     assert failed and all(c.kind == "freshness" for c in failed)
-    assert "2 day(s) behind the replay (2026-09-11)" in failed[0].message
+    assert "is 2 day(s) behind the ledger's last sale (2026-09-11)" in failed[0].message
 
 
 def test_a_quiet_funnel_only_warns(tmp_path, ledger):
@@ -106,3 +109,40 @@ def test_checks_are_recorded_and_a_failure_fails_the_task(tmp_path, ledger, caps
     recorded = pl.read_parquet(tmp_path / "lake" / key)
     assert recorded.schema == pl.Schema(ops.CHECK_SCHEMA)
     assert set(recorded["kind"]) == {"freshness", "reconciliation"}
+
+
+def test_a_quiet_day_is_not_a_late_table(tmp_path, ledger):
+    """The replay applied a day with no new orders and no sessions: gold can't have it."""
+    TruthLedger(ledger).write_day("retail", date(2026, 9, 12), {
+        "orders": [{"order_id": "a", "purchased_at": "2026-09-11T10:00:00"}],  # a status change
+    })  # fmt: skip
+    TruthLedger(ledger).write_day("retail-clickstream", date(2026, 9, 12), {"sessions": []})
+    checks = quality.run(warehouse(tmp_path / "w.duckdb", GOOD), ledger)
+    assert all(c.status == "pass" for c in checks), [(c.name, c.message) for c in checks]
+    by_name = {c.name: c for c in checks}
+    assert by_name["freshness_bi_orders"].checked_day == DAY
+    assert by_name["reconcile_orders"].checked_day == date(2026, 9, 12)
+    assert by_name["reconcile_orders"].observed == "0"
+
+
+def test_each_table_waits_for_its_own_kind_of_activity(tmp_path, ledger):
+    """An order with no items yet moves the order tables, not the sales ones."""
+    TruthLedger(ledger).write_day("retail", date(2026, 9, 12), {
+        "orders": [{"order_id": "c", "purchased_at": "2026-09-12T09:00:00"}],
+    })  # fmt: skip
+    assert quality.expected_days(ledger) == {
+        "orders": date(2026, 9, 12), "items": DAY, "sessions": DAY}  # fmt: skip
+    rows = [*GOOD, ("c", date(2026, 9, 12), 0, 0)]
+    checks = quality.freshness(duckdb.connect(str(warehouse(tmp_path / "w.duckdb", rows))),
+                               quality.expected_days(ledger))  # fmt: skip
+    failed = {c.target[2] for c in checks if c.failed}
+    assert failed == {"fact_order_fulfillment"}  # bi_orders has order c; the fixture's fact doesn't
+
+
+def test_without_web_traffic_the_funnel_checks_are_skipped(tmp_path, ledger):
+    (ledger / "retail-clickstream" / f"day={DAY}" / "truth" / "sessions.jsonl").unlink()
+    checks = quality.run(warehouse(tmp_path / "w.duckdb", GOOD), ledger)
+    skipped = {c.target[2]: c.message for c in checks if c.status == "skipped"}
+    assert skipped == {"fact_sessions": "no web session in the ledger yet",
+                       "bi_funnel_daily": "no web session in the ledger yet"}  # fmt: skip
+    assert not any(c.failed for c in checks)

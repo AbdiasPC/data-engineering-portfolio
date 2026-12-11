@@ -539,27 +539,19 @@ def test_gold_reconciles_with_the_ledger_on_every_replayed_day(built):
 
 @pytest.mark.postgres
 def test_freshness_passes_when_gold_is_current_and_names_the_tables_that_lag(built):
-    con, _, ledger = built
     from retail import quality
 
-    # the fixture is tiny: its last order has no items, so check the last day with an item
-    with_items = {i["order_id"] for d in ledger.days("retail")
-                  for i in ledger.truth("retail", d, "order_items")}  # fmt: skip
-    last_sale = max(
-        date.fromisoformat(o["purchased_at"][:10])
-        for d in ledger.days("retail")
-        for o in ledger.truth("retail", d, "orders")
-        if o["order_id"] in with_items
-    )
-    current = quality.freshness(con, last_sale)
+    con, _, ledger = built
+    expected = quality.expected_days(ledger.root)
+    assert all(expected.values()), expected
+    current = quality.freshness(con, expected)
     assert [(c.name, c.message) for c in current if c.status != "pass"] == []
 
-    later = max(ledger.days("retail")) + timedelta(days=3)  # the replay ran on; gold didn't
+    # the ledger ran on three more days, with sales and visits; gold didn't
+    later = {source: day + timedelta(days=3) for source, day in expected.items()}
     behind = quality.freshness(con, later)
-    assert {c.name for c in behind if c.status == "fail"} == {
-        f"freshness_{f.table}" for f in quality.FRESHNESS if f.severity == "error"
-    }
-    assert {c.name for c in behind if c.status == "warn"} == {
-        f"freshness_{f.table}" for f in quality.FRESHNESS if f.severity == "warn"
-    }
-    assert all("behind the replay" in c.message for c in behind)
+    errors = {f"freshness_{f.table}" for f in quality.FRESHNESS if f.severity == "error"}
+    warnings = {f"freshness_{f.table}" for f in quality.FRESHNESS if f.severity == "warn"}
+    assert {c.name for c in behind if c.status == "fail"} == errors
+    assert {c.name for c in behind if c.status == "warn"} == warnings
+    assert all("3 day(s) behind the ledger's last" in c.message for c in behind)
