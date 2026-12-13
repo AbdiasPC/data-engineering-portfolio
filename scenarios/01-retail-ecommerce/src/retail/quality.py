@@ -33,8 +33,8 @@ from pathlib import Path
 
 import duckdb
 
-from retail import ops
-from retail.lake import open_store
+from dataplat import ops
+from dataplat.lake import open_store
 
 SCENARIO = "retail"  # the store's scenario in the truth ledger
 CLICKSTREAM = "retail-clickstream"  # the website's

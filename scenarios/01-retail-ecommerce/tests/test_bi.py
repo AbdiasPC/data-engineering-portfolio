@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from retail.bi import Spec, SpecError, chart_params, load_spec, stable_uuid, validate
+from retail.bi import Spec, SpecError, chart_params, load_spec, ops_tables, stable_uuid, validate
 
 BI_DIR = Path(__file__).resolve().parents[1] / "bi"
 
@@ -122,16 +122,15 @@ def test_the_same_dashboards_can_read_gold_through_athena(tmp_path, spec):
     assert db["extra"]["engine_params"]["connect_args"] == {}
     assert db["uuid"] == duck["retail_bi/databases/retail_gold.yaml"]["uuid"]
     datasets = {v["table_name"]: v for k, v in athena.items() if "/datasets/" in k}
-    ops = {"retail_executions", "retail_test_results", "retail_costs"}
+    ops = {"retail_executions", "retail_test_results", "platform_costs"}
     assert all(d["schema"] == "data_ops" for n, d in datasets.items() if n in ops)
     assert all(d["schema"] == "retail_lake" for n, d in datasets.items() if n not in ops)
 
 
 def test_monitoring_datasets_take_their_columns_from_the_ops_tables(spec):
-    from retail import ops
     from retail.bi import ops_columns
 
-    for name, _, schema in ops.OPS_TABLES:
+    for name, _, schema in ops_tables():
         columns = dict(ops_columns(name))
         assert list(columns)[:-1] == list(schema) and columns["run_date"] == "VARCHAR"
     executions = dict(ops_columns("retail_executions"))
@@ -144,18 +143,18 @@ def test_monitoring_datasets_take_their_columns_from_the_ops_tables(spec):
 def test_the_snapshot_holds_the_monitoring_tables_from_a_folder_lake(tmp_path):
     import duckdb
 
-    from retail import ops
+    from dataplat import ops
+    from dataplat.lake import LocalStore
     from retail.bi import copy_ops_tables
-    from retail.lake import LocalStore
 
     lake = LocalStore(tmp_path / "lake")
-    ctx = ops.Context("run-1", "airflow", "retail_daily", 1)
+    ctx = ops.Context("run-1", "airflow", "retail_daily", 1, "retail")
     check = ops.Check("freshness", "freshness_bi_orders", ("gold", "gold", "bi_orders"), "pass")
     ops.write_checks(lake, "quality", [check], ctx)
     con = duckdb.connect()
     counts = copy_ops_tables(con, f"file://{tmp_path / 'lake'}")
     assert counts["data_ops.retail_test_results"] == 1
-    assert counts["data_ops.retail_costs"] == 0  # empty, but there: the charts still run
+    assert counts["data_ops.platform_costs"] == 0  # empty, but there: the charts still run
     row = con.execute("SELECT check_name, run_date FROM data_ops.retail_test_results").fetchone()
     assert row[0] == "freshness_bi_orders" and len(row[1]) == 10
 

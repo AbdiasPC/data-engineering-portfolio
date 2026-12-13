@@ -105,7 +105,7 @@ def test_a_failed_task_fails_the_run_even_when_the_monitor_succeeds(dag):
 def test_a_failed_run_sends_an_alert_before_failing(dag):
     command = dag.get_task("fail_if_a_task_failed").bash_command
     alert, rest = command.split("; ", 1)
-    assert alert.endswith('retail.alerts failed --run-id "$AIRFLOW_CTX_DAG_RUN_ID"')
+    assert alert.endswith('dataplat.alerts failed --run-id "$AIRFLOW_CTX_DAG_RUN_ID"')
     assert rest.endswith("exit 1")  # the run fails even if the alert couldn't be sent
 
 
@@ -113,7 +113,7 @@ def test_only_a_run_with_no_failure_counts_as_a_heartbeat(dag):
     beat = dag.get_task("heartbeat")
     assert beat.trigger_rule == "none_failed"  # a finished replay's skipped run counts
     assert beat.upstream_task_ids == PIPELINE | {"monitor"}
-    assert "retail.alerts heartbeat" in beat.bash_command
+    assert "dataplat.alerts heartbeat" in beat.bash_command
 
 
 def test_dbt_is_recorded_whether_the_build_passed_or_not(dag):
@@ -135,11 +135,12 @@ def test_quality_is_checked_against_the_truth_ledger(dag):
 
 
 def test_costs_are_collected_once_a_day(bag):
-    costs = bag.dags["retail_costs"]
+    costs = bag.dags["platform_costs"]
     assert [t.task_id for t in costs.tasks] == ["collect_costs"]
     assert costs.catchup is False
     command = costs.get_task("collect_costs").bash_command
-    assert "retail.costs" in command and "--days 3" in command
+    assert "dataplat.costs" in command and "--days 3" in command
+    assert "--workgroup retail" in command
     assert "--ops-database" not in command  # folder lake: nothing to collect, no Glue
 
 
@@ -156,8 +157,8 @@ def test_the_runtime_sets_what_the_dag_reads():
         "RETAIL_SCHEDULE", "RETAIL_LAKE_URL", "RETAIL_STATE_URL",
     ):  # fmt: skip
         assert name in env and name in dag_source, name
-    assert "RETAIL_DATABASE_HOST" in env  # read by retail.awscreds database-url
-    # read by retail.alerts, in the heartbeat and failure tasks
+    assert "RETAIL_DATABASE_HOST" in env  # read by dataplat.awscreds database-url
+    # read by dataplat.alerts, in the heartbeat and failure tasks
     assert {"RETAIL_ALERTS_TOPIC_ARN", "RETAIL_METRICS_NAMESPACE"} <= set(env)
     assert env["AIRFLOW__CORE__EXECUTOR"] == "LocalExecutor"
     # the data folder is mounted where the DAG looks for it
@@ -188,14 +189,14 @@ def test_on_aws_tasks_read_the_store_password_when_they_start(monkeypatch):
     for task_id in ("replay_day", "extract_store"):
         command = dag.get_task(task_id).bash_command
         assert command.startswith(
-            'RETAIL_DATABASE_URL="$(/opt/pipeline/bin/python -m retail.awscreds database-url)"'
+            'RETAIL_DATABASE_URL="$(/opt/pipeline/bin/python -m dataplat.awscreds database-url)"'
             " && export RETAIL_DATABASE_URL && "
         ), task_id
-    assert "retail.awscreds" not in dag.get_task("load_bronze").bash_command
+    assert "dataplat.awscreds" not in dag.get_task("load_bronze").bash_command
 
 
 def test_a_local_store_url_is_used_as_is(dag):
-    assert "retail.awscreds" not in dag.get_task("extract_store").bash_command
+    assert "dataplat.awscreds" not in dag.get_task("extract_store").bash_command
 
 
 def test_the_lake_and_state_default_to_folders(dag):
@@ -228,14 +229,14 @@ def test_on_an_s3_lake_dbt_gets_keys_and_gold_is_cataloged(monkeypatch):
     bag = DagBag(dag_folder=str(AIRFLOW_DIR / "dags"), include_examples=False)
     dag = bag.dags["retail_daily"]
     build = dag.get_task("build_warehouse")
-    assert 'eval "$(' in build.bash_command and "retail.awscreds" in build.bash_command
+    assert 'eval "$(' in build.bash_command and "dataplat.awscreds" in build.bash_command
     assert build.env["DBT_TARGET"] == "s3"
     assert "--catalog-database retail_lake" in dag.get_task("publish_silver_gold").bash_command
     assert "--ops-database data_ops" in dag.get_task("monitor").bash_command
 
 
 def test_a_local_lake_needs_no_keys(dag):
-    assert "retail.awscreds" not in dag.get_task("build_warehouse").bash_command
+    assert "dataplat.awscreds" not in dag.get_task("build_warehouse").bash_command
 
 
 def test_every_source_lands_in_the_lakes_raw_zone_first(dag):

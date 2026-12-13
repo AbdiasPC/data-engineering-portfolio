@@ -7,7 +7,7 @@ import boto3
 import psycopg
 from botocore.stub import Stubber
 
-from retail.awscreds import database_url, exports
+from dataplat.awscreds import database_url, exports
 
 
 def test_session_credentials_become_quoted_exports():

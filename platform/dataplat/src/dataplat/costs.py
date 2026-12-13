@@ -1,32 +1,39 @@
-"""What the project costs: daily spend by AWS service, and what Athena scanned.
+"""What the platform costs: daily spend by AWS service, and what Athena scanned.
 
-Two sources, one row per day and service in ``retail_costs`` (``data_ops``):
+Two sources, one row per day and service in ``platform_costs`` (``data_ops``):
 
 * **Cost Explorer**: the account's cost per service and day, as billed, before
   credits and refunds (the account runs on credits, which would hide it). The
-  account holds only this portfolio, so it's the project's cost. Each call
+  account holds only this portfolio, so it's the platform's cost. Each call
   costs $0.01, so this runs once a day, and AWS finishes a day's numbers about
   a day late: every run collects the last ``--days`` days again and replaces them.
-* **Athena workgroup** ``retail``: every query of the day (the dashboards, SQL
-  Lab, checks), the bytes it scanned and what that costs at $5 per TB, with
-  Athena's 10 MB minimum per query. Exact on the day it runs, where Cost
+* **Athena workgroups** (one per domain, ``--workgroup``): every query of the
+  day (the dashboards, SQL Lab, checks), the bytes it scanned and what that
+  costs at $5 per TB, with Athena's 10 MB minimum per query. Exact on the day it runs, where Cost
   Explorer is late and rounds small amounts away.
 
-Run it daily (the ``retail_costs`` DAG)::
+The costs are the platform's, not a domain's: their project is ``platform``.
+The table was ``retail_costs`` before there was a second domain; registering
+drops that name.
 
-    python -m retail.costs --lake s3://… --ops-database data_ops
+Run it daily (the ``platform_costs`` DAG)::
+
+    python -m dataplat.costs --lake s3://… --workgroup retail --ops-database data_ops
 """
 
 import argparse
 import io
 from collections import defaultdict
+from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 
 import boto3
 import polars as pl
 
-from retail import ops
-from retail.lake import ObjectStore, S3Store, open_store
+from dataplat import ops
+from dataplat.lake import ObjectStore, S3Store, open_store
+
+RENAMED = ("retail_costs",)  # this table's earlier names, dropped from the catalog
 
 ATHENA_USD_PER_TB = 5.0
 ATHENA_MIN_BYTES = 10 * 1024**2  # billed per query, at least 10 MB
@@ -100,7 +107,7 @@ def write_costs(lake: ObjectStore, rows: list[dict], days: list[date], source: s
     """One file per day and source; collecting a day again replaces it."""
     collected_at = ops._now()
     frame = pl.DataFrame(
-        [{"project": ops.PROJECT, **r, "collected_at": collected_at} for r in rows],
+        [{"project": ops.PLATFORM, **r, "collected_at": collected_at} for r in rows],
         schema=ops.COST_SCHEMA, orient="row",
     )  # fmt: skip
     keys = []
@@ -117,8 +124,13 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--lake", required=True)
     parser.add_argument("--days", type=int, default=3, help="collect again the last N days")
-    parser.add_argument("--workgroup", default="retail")
-    parser.add_argument("--ops-database", help="Glue database to register retail_costs in")
+    parser.add_argument(
+        "--workgroup",
+        action="append",
+        default=[],
+        help="an Athena workgroup to count queries of (repeat for each domain)",
+    )
+    parser.add_argument("--ops-database", help="Glue database to register platform_costs in")
     args = parser.parse_args(argv)
 
     lake = open_store(args.lake)
@@ -128,18 +140,20 @@ def main(argv: list[str] | None = None) -> None:
     today = datetime.now(UTC).date()
     days = [today - timedelta(days=n) for n in range(args.days, -1, -1)]  # today so far, too
     start, end = days[0], today + timedelta(days=1)
-    for source, rows in (
-        ("cost_explorer", cost_explorer(start, end)),
-        ("athena", athena(args.workgroup, start, end)),
-    ):
+    athena_rows = [row for wg in args.workgroup for row in athena(wg, start, end)]
+    for source, rows in (("cost_explorer", cost_explorer(start, end)), ("athena", athena_rows)):
         write_costs(lake, rows, days, source)
         total = sum(r["cost_usd"] for r in rows)
         print(f"{source}: {len(rows)} rows, ${total:,.4f} from {start} to {today}")
     if args.ops_database:
-        from retail import catalog
+        from dataplat import catalog
 
-        tables = [t for t in ops.ops_tables(lake) if t.name == f"{ops.PROJECT}_costs"]
-        catalog.register(lake, boto3.client("glue"), args.ops_database, tables)
+        glue = boto3.client("glue")
+        catalog.register(lake, glue, args.ops_database, ops.ops_tables(lake, ops.PLATFORM_TABLES))
+        for name in RENAMED:
+            with suppress(glue.exceptions.EntityNotFoundException):
+                glue.delete_table(DatabaseName=args.ops_database, Name=name)
+                print(f"dropped {args.ops_database}.{name}: it's platform_costs now")
 
 
 if __name__ == "__main__":

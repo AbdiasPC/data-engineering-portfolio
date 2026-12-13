@@ -11,6 +11,12 @@ from olist_fixture import write_fixture
 from retail.olist import load_olist
 
 
+@pytest.fixture(autouse=True)
+def retail_domain(monkeypatch):
+    """Monitoring records name their domain; these tests are retail's."""
+    monkeypatch.setenv("DATAPLAT_PROJECT", "retail")
+
+
 @pytest.fixture
 def olist_dir(tmp_path):
     return write_fixture(tmp_path / "olist")

@@ -43,21 +43,38 @@ models:
                 field: product_id
 
   - name: silver_orders
-    description: One row per order at its latest known status.
+    description: >
+      One row per order at its latest known status. A data product: the
+      payments domain reads it from the lake, so its columns and types are a
+      contract (dbt fails the build if the model drifts from them).
+    config:
+      contract: {enforced: true}
+      meta: {owner: retail, consumers: [payments]}
     columns:
       - name: order_id
+        data_type: varchar
         data_tests: [unique, not_null]
       - name: customer_id
+        data_type: varchar
         data_tests:
           - relationships:
               arguments:
                 to: ref('silver_customers')
                 field: customer_id
       - name: status
+        data_type: varchar
         data_tests:
           - accepted_values:
               arguments:
                 values: [created, approved, shipped, delivered, canceled, unavailable, invoiced, processing]
+      - {name: purchased_at, data_type: timestamp}
+      - {name: approved_at, data_type: timestamp}
+      - {name: shipped_at, data_type: timestamp}
+      - {name: delivered_at, data_type: timestamp}
+      - {name: estimated_delivery_at, data_type: timestamp}
+      - {name: is_deleted, data_type: boolean}
+      - {name: source_updated_at, data_type: timestamp with time zone}
+      - {name: extracted_at, data_type: timestamp with time zone}
 
   - name: silver_order_items
     description: One row per order item, latest version.
@@ -82,18 +99,32 @@ models:
         data_tests: [not_null]
 
   - name: silver_payments
-    description: One row per payment of an order, latest version.
+    description: >
+      One row per payment of an order, latest version. A data product: the
+      payments domain reconciles every card payment in it against the
+      processor's settlements, so its columns and types are a contract.
+    config:
+      contract: {enforced: true}
+      meta: {owner: retail, consumers: [payments]}
     data_tests:
       - unique_combination:
           arguments:
             columns: [order_id, payment_seq]
     columns:
       - name: order_id
+        data_type: varchar
         data_tests:
           - relationships:
               arguments:
                 to: ref('silver_orders')
                 field: order_id
+      - {name: payment_seq, data_type: bigint}
+      - {name: payment_type, data_type: varchar}
+      - {name: installments, data_type: bigint}
+      - {name: amount, data_type: "decimal(38,2)"}
+      - {name: is_deleted, data_type: boolean}
+      - {name: source_updated_at, data_type: timestamp with time zone}
+      - {name: extracted_at, data_type: timestamp with time zone}
 
   - name: silver_reviews
     description: One row per review of an order; (review_id, order_id) is the key.

@@ -12,14 +12,14 @@ import duckdb
 import psycopg
 import pytest
 
+from dataplat.lake import LocalStore
+from dataplat.state import LocalState
 from desim import TruthLedger
 from retail.backfill import run
 from retail.compact import compact_all
 from retail.extract import extract_all, load_config
-from retail.lake import LocalStore
 from retail.load_bronze import load_all
 from retail.replay import replay_days
-from retail.state import LocalState
 
 DBT_DIR = Path(__file__).parents[1] / "dbt"
 TODAY = date(2026, 12, 5)
@@ -407,7 +407,7 @@ def test_the_bi_snapshot_holds_every_gold_table(built, bi_snapshot):
     # and the monitoring tables, empty without a lake to copy them from
     assert {t: n for t, n in counts.items() if t not in in_gold} == {
         "data_ops.retail_step_details": 0, "data_ops.retail_executions": 0,
-        "data_ops.retail_test_results": 0, "data_ops.retail_costs": 0,
+        "data_ops.retail_test_results": 0, "data_ops.platform_costs": 0,
     }  # fmt: skip
     assert not path.with_suffix(".tmp").exists()  # written aside, then renamed into place
 
@@ -497,12 +497,14 @@ def test_dbt_project_parses_without_a_lake(tmp_path):
 @pytest.mark.postgres
 def test_dbt_steps_come_from_the_real_run_results(built):
     """Every model and seed of the build is a step, with the lake or warehouse tables it read."""
-    from retail import ops
+    from dataplat import ops
+    from retail.ops import lake_inputs
 
     con, store, _ = built
     target = store["lake"].parent / "target"
     steps = ops.dbt_steps(json.loads((target / "run_results.json").read_text()),
-                          json.loads((target / "manifest.json").read_text()))  # fmt: skip
+                          json.loads((target / "manifest.json").read_text()),
+                          lake_inputs=lake_inputs)  # fmt: skip
     built_tables = {(s, t) for s, t in con.execute(
         "SELECT table_schema, table_name FROM information_schema.tables "
         "WHERE table_schema IN ('silver', 'gold', 'reference')").fetchall()}  # fmt: skip
@@ -555,3 +557,16 @@ def test_freshness_passes_when_gold_is_current_and_names_the_tables_that_lag(bui
     assert {c.name for c in behind if c.status == "fail"} == errors
     assert {c.name for c in behind if c.status == "warn"} == warnings
     assert all("3 day(s) behind the ledger's last" in c.message for c in behind)
+
+
+def test_the_tables_payments_reads_are_under_an_enforced_contract():
+    """Retail's data products for payments: dbt fails the build if one drifts."""
+    import yaml
+
+    spec = yaml.safe_load((DBT_DIR / "models/silver/_silver.yml").read_text())
+    models = {m["name"]: m for m in spec["models"]}
+    for name in ("silver_orders", "silver_payments"):
+        model = models[name]
+        assert model["config"]["contract"] == {"enforced": True}, name
+        assert "payments" in model["config"]["meta"]["consumers"]
+        assert all(c.get("data_type") for c in model["columns"]), name

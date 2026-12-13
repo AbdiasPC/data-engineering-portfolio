@@ -4,6 +4,7 @@ Shared infrastructure that the scenarios run on. Each piece is defined as code, 
 
 | Piece | Purpose | Status |
 |---|---|---|
+| [dataplat](dataplat/) | The shared Python: lake and state stores, monitoring, catalog, publishing, costs and alerts, used by every domain | Done |
 | Local AWS emulator (Floci) | Free local stand-in for S3, DynamoDB, Glue and more, for development and CI | Done |
 | [Runtime (Docker Compose on an AWS VM)](runtime/) | Airflow and Superset, always on, reached through Systems Manager; the same stack runs in CI | Done |
 | [Orchestration (Airflow)](airflow/) | The DAG: one simulated day per run, every hour | Done |

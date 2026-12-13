@@ -455,7 +455,7 @@ dashboards:
           reached the replayed day (freshness) and matches the simulator's truth ledger
           (reconciliation), in retail_test_results. A failed check stops publishing and emails
           an alert. **Costs**: what AWS billed per service, before credits, and what Athena
-          scanned (retail_costs, collected daily; AWS reports a day late).
+          scanned (platform_costs, collected daily; AWS reports a day late).
         height: 16
       - charts: [ops_runs, ops_failed_loads, ops_rows_moved, ops_rows_rejected]
         height: 22

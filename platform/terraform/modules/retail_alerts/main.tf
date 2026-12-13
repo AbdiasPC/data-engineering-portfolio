@@ -2,7 +2,7 @@
 # pipeline goes quiet.
 #
 # * A run with a failed task publishes to the topic right away (the DAG's
-#   fail_if_a_task_failed task, retail.alerts failed).
+#   fail_if_a_task_failed task, dataplat.alerts failed).
 # * Every run that finishes with no failed task adds 1 to the metric
 #   Retail/SuccessfulRuns (the DAG's heartbeat task). The alarm fires when the
 #   metric stays empty for `quiet_hours` hours in a row: failing runs, a stuck

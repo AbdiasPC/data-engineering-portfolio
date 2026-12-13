@@ -32,7 +32,8 @@ import yaml
 NAMESPACE = uuid.UUID("6f1f7a4e-3c2b-4d8e-9a5f-0b7c1d2e3f40")
 VERSION = "1.0.0"
 SCHEMA = "gold"
-# Datasets with `schema: ops` read the monitoring tables (retail.ops), which live
+PROJECT = "retail"  # the domain these dashboards are about
+# Datasets with `schema: ops` read the monitoring tables (dataplat.ops), which live
 # in their own database: data_ops in Glue, and a schema of that name in the snapshot
 OPS_SCHEMA = "data_ops"
 # The same dashboards can read the local snapshot (DuckDB) or the lake on AWS
@@ -104,7 +105,7 @@ def snapshot(
 
 
 def _sql_type(dtype) -> str:
-    from retail.catalog import glue_type
+    from dataplat.catalog import glue_type
 
     kind = glue_type(dtype)
     return {"string": "VARCHAR", "timestamp": "TIMESTAMP"}.get(kind, kind.upper())
@@ -112,22 +113,28 @@ def _sql_type(dtype) -> str:
 
 def ops_columns(table: str) -> list[tuple[str, str]]:
     """The columns of a monitoring table as SQL types, its run_date partition last."""
-    from retail import ops
+    from dataplat import ops
 
-    for name, _, schema in ops.OPS_TABLES:
-        if name == table:
-            return [(c, _sql_type(t)) for c, t in schema.items()] + [("run_date", "VARCHAR")]
-    raise SpecError(f"{table} isn't a monitoring table (see retail.ops.OPS_TABLES)")
+    try:
+        schema = ops.table_schema(table)
+    except KeyError as error:
+        raise SpecError(str(error.args[0])) from None
+    return [(c, _sql_type(t)) for c, t in schema.items()] + [("run_date", "VARCHAR")]
+
+
+def ops_tables() -> list:
+    """The monitoring tables the dashboards read: retail's, and the platform's costs."""
+    from dataplat import ops
+
+    return ops.domain_tables(PROJECT) + list(ops.PLATFORM_TABLES)
 
 
 def copy_ops_tables(con: duckdb.DuckDBPyConnection, lake: str | None) -> dict[str, int]:
     """Create every monitoring table in OPS_SCHEMA, filled from a folder lake if given."""
-    from retail import ops
-
     root = Path(lake.removeprefix("file://")) if lake and lake.startswith("file://") else None
     con.execute(f"CREATE SCHEMA IF NOT EXISTS {OPS_SCHEMA}")
     counts = {}
-    for name, prefix, _ in ops.OPS_TABLES:
+    for name, prefix, _ in ops_tables():
         columns = ", ".join(f'"{c}" {t}' for c, t in ops_columns(name))
         con.execute(f"CREATE OR REPLACE TABLE {OPS_SCHEMA}.{name} ({columns})")
         files = sorted(str(f) for f in (root / prefix).glob("run_date=*/*.parquet")) if root else []
@@ -539,7 +546,7 @@ def bundle_files(
 ) -> dict[str, dict[str, Any]]:  # fmt: skip
     """Every file of the import bundle, by path inside the zip.
 
-    Gold column types come from the snapshot, monitoring ones from retail.ops.
+    Gold column types come from the snapshot, monitoring ones from dataplat.ops.
     ``schema`` is where the gold tables are in the database Superset opens
     (``gold`` in the snapshot, the Glue database on Athena), ``ops_schema``
     where the monitoring tables are (``data_ops`` in both).

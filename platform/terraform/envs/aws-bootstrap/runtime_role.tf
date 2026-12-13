@@ -81,7 +81,7 @@ data "aws_iam_policy_document" "runtime" {
     resources = [local.rds_secrets]
   }
   statement {
-    # retail.alerts: a failed run emails through the topic (envs/aws, module
+    # dataplat.alerts: a failed run emails through the topic (envs/aws, module
     # retail_alerts) ...
     sid       = "Alert"
     actions   = ["sns:Publish"]
@@ -100,7 +100,7 @@ data "aws_iam_policy_document" "runtime" {
     }
   }
   statement {
-    # retail.costs: the daily bill by service, for the data operations
+    # dataplat.costs: the daily bill by service, for the data operations
     # dashboard. Cost Explorer has no resources to scope to; each call is $0.01.
     sid       = "Costs"
     actions   = ["ce:GetCostAndUsage"]

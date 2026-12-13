@@ -10,6 +10,7 @@ FROM apache/airflow:${AIRFLOW_VERSION}-python3.12
 USER root
 COPY pyproject.toml uv.lock README.md LICENSE /src/
 COPY simulator/src /src/simulator/src
+COPY platform/dataplat/src /src/platform/dataplat/src
 COPY scenarios/01-retail-ecommerce/src /src/scenarios/01-retail-ecommerce/src
 # The pipeline gets the exact versions in uv.lock, the ones the tests and CI ran
 # with: uv (only for this step) turns the lock into pip constraints.

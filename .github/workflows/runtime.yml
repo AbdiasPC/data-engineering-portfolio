@@ -14,6 +14,7 @@ on:
       - platform/superset/**
       - scenarios/01-retail-ecommerce/**
       - simulator/**
+      - platform/dataplat/**
       - Makefile
       - pyproject.toml
       - uv.lock

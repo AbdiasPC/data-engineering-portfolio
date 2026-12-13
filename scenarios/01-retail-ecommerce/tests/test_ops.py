@@ -9,11 +9,12 @@ import pytest
 from moto import mock_aws
 from test_compact import raw  # noqa: F401 (fixture)
 
+from dataplat import ops
+from dataplat.lake import LocalStore, open_store
 from retail import compact as compact_cli
-from retail import ops
-from retail.lake import LocalStore, open_store
+from retail import ops as hops
 
-CTX = ops.Context("exec-1", "make", "retail", 1)
+CTX = ops.Context("exec-1", "make", "retail", 1, "retail")
 T0 = datetime(2026, 12, 9, 10, 0, 0)
 
 
@@ -27,7 +28,7 @@ def steps_of(lake, execution_id=None) -> pl.DataFrame:
 
 
 def step(task, table, status="success", layer="raw", attempt=1, execution="exec-1", **kw):
-    ctx = ops.Context(execution, "airflow", "retail_daily", attempt)
+    ctx = ops.Context(execution, "airflow", "retail_daily", attempt, "retail")
     return ops.Step(task, (layer, "retail_lake", table), [("source", "shop", table[4:])], status,
                     T0, T0 + timedelta(seconds=5), **kw).row(ctx, T0)  # fmt: skip
 
@@ -46,9 +47,16 @@ def test_airflow_runs_are_executions_and_retries_are_attempts():
 
 
 def test_make_sets_the_execution_and_a_bare_run_gets_its_own():
-    ctx = ops.Context.from_env({"RETAIL_EXECUTION_ID": "make-1", "RETAIL_ORCHESTRATOR": "make"})
+    ctx = ops.Context.from_env(
+        {
+            "DATAPLAT_EXECUTION_ID": "make-1",
+            "DATAPLAT_ORCHESTRATOR": "make",
+            "DATAPLAT_PROJECT": "retail",
+        }
+    )
     assert (ctx.execution_id, ctx.orchestrator, ctx.attempt) == ("make-1", "make", 1)
-    a, b = ops.Context.from_env({}), ops.Context.from_env({})
+    bare = {"DATAPLAT_PROJECT": "retail"}
+    a, b = ops.Context.from_env(bare), ops.Context.from_env(bare)
     assert a.execution_id.startswith("manual-") and a.execution_id != b.execution_id
 
 
@@ -58,9 +66,9 @@ def test_make_sets_the_execution_and_a_bare_run_gets_its_own():
 def test_a_failure_is_recorded_with_the_table_it_was_working_on(lake):
     recorder = ops.Recorder(lake, "extract", CTX)
     with pytest.raises(RuntimeError), recorder.recording():
-        recorder.add(ops.Step("extract", *ops.extract_target("customers"), "success", T0, T0))
+        recorder.add(ops.Step("extract", *hops.extract_target("customers"), "success", T0, T0))
         error = RuntimeError("connection reset")
-        ops.tag(error, *ops.extract_target("orders"))
+        ops.tag(error, *hops.extract_target("orders"))
         raise error
     steps = steps_of(lake)
     assert steps.select("table_name", "status").rows() == [
@@ -86,15 +94,15 @@ def test_recording_never_breaks_the_data(lake, capsys):
 
     recorder = ops.Recorder(Broken(), "extract", CTX)
     with recorder.recording():
-        recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success"))
+        recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success"))
     assert "could not record extract steps" in capsys.readouterr().err
 
 
 def test_steps_are_partitioned_by_day_and_named_after_their_execution(lake):
     recorder = ops.Recorder(
-        lake, "extract", ops.Context("scheduled__2026-12-09T05:00", "a", "p", 3)
+        lake, "extract", ops.Context("scheduled__2026-12-09T05:00", "a", "p", 3, "retail")
     )
-    recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success"))
+    recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success"))
     key = recorder.flush()
     assert key.startswith("ops/step_details/run_date=")
     assert key.split("/")[-1].startswith("scheduled__2026-12-09T05_00__extract__a3__")
@@ -109,7 +117,7 @@ def test_compaction_records_each_day_it_rewrote_and_a_skip_when_nothing_changed(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setenv("RETAIL_EXECUTION_ID", "first")
+    monkeypatch.setenv("DATAPLAT_EXECUTION_ID", "first")
     url = f"file://{tmp_path / 'lake'}"
     compact_cli.main(["--raw", f"file://{raw.root}", "--lake", url])
     lake = open_store(url)
@@ -121,7 +129,7 @@ def test_compaction_records_each_day_it_rewrote_and_a_skip_when_nothing_changed(
     assert row["source_table"] == "raw_clickstream" and row["partition"].startswith("dt=")
     assert row["rows_in"] == row["rows_out"] + row["rows_rejected"]
 
-    monkeypatch.setenv("RETAIL_EXECUTION_ID", "second")
+    monkeypatch.setenv("DATAPLAT_EXECUTION_ID", "second")
     compact_cli.main(["--raw", f"file://{raw.root}", "--lake", url])
     assert steps_of(lake, "second").select("status", "rows_out").rows() == [("skipped", 0)]
 
@@ -148,7 +156,7 @@ def test_dbt_records_models_and_seeds_with_their_inputs_but_not_tests():
         {"unique_id": "model.retail.silver_sessions", "status": "skipped", "timing": []},
         {"unique_id": "test.retail.unique_silver_orders_order_id", "status": "pass"},
     ]}  # fmt: skip
-    steps = {s.target[2]: s for s in ops.dbt_steps(results, manifest)}
+    steps = {s.target[2]: s for s in ops.dbt_steps(results, manifest, lake_inputs=hops.lake_inputs)}
     assert set(steps) == {"silver_orders", "state_region", "fact_order_items", "silver_sessions"}
     assert steps["silver_orders"].inputs == [("bronze", "retail_lake", "bronze_orders")]
     assert steps["silver_orders"].target == ("silver", "silver", "silver_orders")
@@ -258,7 +266,7 @@ def test_a_task_airflow_retried_counts_its_last_attempt():
 
 def test_executions_are_rewritten_not_duplicated(lake):
     recorder = ops.Recorder(lake, "extract", CTX)
-    recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
+    recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success", rows_out=1))
     recorder.flush()
     for _ in range(2):
         ops.write_executions(lake, ops.summarize(steps_of(lake)))
@@ -270,7 +278,7 @@ def test_executions_are_rewritten_not_duplicated(lake):
 
 def test_summarize_reports_failures_and_can_fail_the_run(lake, tmp_path, capsys):
     recorder = ops.Recorder(lake, "extract", CTX)
-    recorder.add(ops.Step("extract", *ops.extract_target("orders"), "failed", error="boom"))
+    recorder.add(ops.Step("extract", *hops.extract_target("orders"), "failed", error="boom"))
     recorder.flush()
     url = f"file://{tmp_path / 'lake'}"
     ops.main(["summarize", "--lake", url])  # reports, doesn't fail
@@ -288,7 +296,7 @@ def test_ops_tables_are_cataloged_with_one_partition_per_day():
         glue.create_database(DatabaseInput={"Name": "data_ops"})
         lake = open_store("s3://lake")
         recorder = ops.Recorder(lake, "extract", CTX)
-        recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
+        recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success", rows_out=1))
         recorder.flush()
         ops.write_executions(lake, ops.summarize(steps_of(lake)))
         check = ops.Check("freshness", "freshness_bi_orders", ("gold", "gold", "bi_orders"), "pass")
@@ -296,7 +304,7 @@ def test_ops_tables_are_cataloged_with_one_partition_per_day():
 
         from retail import catalog
 
-        catalog.register(lake, glue, "data_ops", ops.ops_tables(lake))
+        catalog.register(lake, glue, "data_ops", ops.ops_tables(lake, ops.domain_tables("retail")))
         names = {t["Name"] for t in glue.get_tables(DatabaseName="data_ops")["TableList"]}
         assert names == {"retail_step_details", "retail_executions", "retail_test_results"}
         for name in ("retail_step_details", "retail_executions", "retail_test_results"):
@@ -311,18 +319,6 @@ def test_ops_tables_are_cataloged_with_one_partition_per_day():
         assert "Data operations monitor" in spec["Description"]
 
 
-def test_the_first_home_of_the_tables_is_cleaned_up():
-    with mock_aws():
-        glue = boto3.client("glue", region_name="us-east-1")
-        glue.create_database(DatabaseInput={"Name": "retail_lake"})
-        glue.create_table(DatabaseName="retail_lake", TableInput={"Name": "ops_executions"})
-        glue.create_table(DatabaseName="retail_lake", TableInput={"Name": "silver_orders"})
-        assert ops.retire_legacy_tables(glue) == ["ops_executions"]
-        assert ops.retire_legacy_tables(glue) == []  # nothing left: a no-op
-        names = [t["Name"] for t in glue.get_tables(DatabaseName="retail_lake")["TableList"]]
-        assert names == ["silver_orders"]
-
-
 def test_every_row_names_its_project():
     row = step("extract", "raw_orders")
     assert row["project"] == "retail"
@@ -334,8 +330,10 @@ def test_steps_recorded_before_the_project_column_still_name_their_project(lake)
     """Step files written before ``project`` existed lack the column; their
     executions are summarized as this project's, not with an empty project."""
     for execution in ("before", "after"):
-        recorder = ops.Recorder(lake, "extract", ops.Context(execution, "make", "retail", 1))
-        recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
+        recorder = ops.Recorder(
+            lake, "extract", ops.Context(execution, "make", "retail", 1, "retail")
+        )
+        recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success", rows_out=1))
         recorder.flush()
     (old,) = ops.step_keys(lake, execution_id="before")
     lake.put(old, _parquet(pl.read_parquet(io.BytesIO(lake.get(old))).drop("project")))
@@ -353,15 +351,17 @@ def _parquet(df: pl.DataFrame) -> bytes:
 
 def test_the_step_schema_round_trips_through_parquet(lake):
     recorder = ops.Recorder(lake, "extract", CTX)
-    recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success"))
+    recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success"))
     key = recorder.flush()
     assert pl.read_parquet(io.BytesIO(lake.get(key))).schema == pl.Schema(ops.STEP_SCHEMA)
 
 
 def test_summarize_picks_the_current_execution_and_any_left_unsummarized(lake):
     for execution in ("old-done", "old-missed", "current"):
-        recorder = ops.Recorder(lake, "extract", ops.Context(execution, "make", "retail", 1))
-        recorder.add(ops.Step("extract", *ops.extract_target("orders"), "success", rows_out=1))
+        recorder = ops.Recorder(
+            lake, "extract", ops.Context(execution, "make", "retail", 1, "retail")
+        )
+        recorder.add(ops.Step("extract", *hops.extract_target("orders"), "success", rows_out=1))
         recorder.flush()
     ops.write_executions(lake, ops.summarize(steps_of(lake, "old-done")))
     picked = {ops.execution_of(k) for k in ops.to_summarize(lake, 2, current="current")}

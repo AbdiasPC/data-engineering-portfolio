@@ -49,9 +49,9 @@ import polars as pl
 import psycopg
 from psycopg import sql
 
+from dataplat.lake import MissingInfrastructure, ObjectStore, open_store
+from dataplat.state import LockedError, WatermarkState, open_state
 from retail import ops
-from retail.lake import MissingInfrastructure, ObjectStore, open_store
-from retail.state import LockedError, WatermarkState, open_state
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 EXTRACTOR_VERSION = "2.0.0"  # 2: lands raw JSON Lines; bronze is loaded from raw

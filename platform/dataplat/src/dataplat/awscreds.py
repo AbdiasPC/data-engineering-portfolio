@@ -4,7 +4,7 @@ boto3 reads an ``aws login`` session (or any profile) by itself. DuckDB, which
 dbt uses to read the lake from S3, only takes keys from its settings, so a task
 that runs dbt first loads them into its own environment::
 
-    eval "$(python -m retail.awscreds)" && dbt build ...
+    eval "$(python -m dataplat.awscreds)" && dbt build ...
 
 The keys are short-lived: boto3 refreshes the session when it needs to, so
 each task gets fresh ones. Nothing is printed when no credentials are found,
@@ -15,7 +15,7 @@ logged: ``eval`` consumes them.
 the password in Secrets Manager and rotates it. A task reads it into its own
 environment when it starts, so it always has the current password::
 
-    RETAIL_DATABASE_URL="$(python -m retail.awscreds database-url)" && ...
+    RETAIL_DATABASE_URL="$(python -m dataplat.awscreds database-url)" && ...
 
 It reads the secret's ARN and the host from ``RETAIL_DATABASE_SECRET_ARN`` and
 ``RETAIL_DATABASE_HOST`` (``host:port``), and the database name from
@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
     if args:
-        sys.exit("usage: python -m retail.awscreds [database-url]")
+        sys.exit("usage: python -m dataplat.awscreds [database-url]")
     text = exports()
     if text:
         print(text)

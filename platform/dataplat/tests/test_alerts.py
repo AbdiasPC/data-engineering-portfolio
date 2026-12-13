@@ -3,7 +3,7 @@
 import boto3
 from botocore.stub import ANY, Stubber
 
-from retail.alerts import failed, failure_message, heartbeat, main
+from dataplat.alerts import failed, failure_message, heartbeat, main
 
 TOPIC = "arn:aws:sns:us-east-2:123456789012:retail-alerts"
 

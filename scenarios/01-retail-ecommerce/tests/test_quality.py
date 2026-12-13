@@ -4,9 +4,10 @@ import duckdb
 import polars as pl
 import pytest
 
+from dataplat import ops
+from dataplat.lake import LocalStore
 from desim.ledger import TruthLedger
-from retail import ops, quality
-from retail.lake import LocalStore
+from retail import quality
 
 DAY = date(2026, 9, 11)
 

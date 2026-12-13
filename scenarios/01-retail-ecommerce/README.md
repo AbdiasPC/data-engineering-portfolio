@@ -235,7 +235,7 @@ Every step that moves data between layers records what it did, and a summary rol
 | `retail_executions` | One row per execution, layer, schema and table | The baseline: did this table load in this run, how many rows, how long. Status is `failed` if any step failed, `skipped` if it ran and found nothing new, otherwise `success`. Alerts start here |
 | `retail_step_details` | One row per hop (extract, load_bronze, compact, dbt model, publish) | Diagnosis: where in the chain a table lost time or rows. Each row repeats its table's `layer`, `schema_name` and `table_name`, so it aggregates straight into its execution |
 | `retail_test_results` | One row per check, per run and attempt | Data quality: every dbt test, the freshness of gold and the reconciliation with the ledger ([below](#data-quality-checks)) |
-| `retail_costs` | One row per day, source and service | What the platform costs: the AWS bill by service, and Athena's queries and bytes scanned ([below](#costs)) |
+| `platform_costs` | One row per day, source and service | What the platform costs (the platform's, shared by every domain): the AWS bill by service, and Athena's queries and bytes scanned ([below](#costs)) |
 
 The hops recorded, written as layer.schema.table:
 
@@ -290,7 +290,7 @@ ORDER BY started_at DESC;
 
 ### Costs
 
-The `retail_costs` DAG runs once a day (06:30 UTC) and writes the last three days to `retail_costs`. Three days, because AWS keeps revising its numbers for a day or two; each file for a day is overwritten.
+The `platform_costs` DAG runs once a day (06:30 UTC) and writes the last three days to `platform_costs`. Three days, because AWS keeps revising its numbers for a day or two; each file for a day is overwritten.
 
 - **AWS bill** (`source = 'cost_explorer'`): unblended cost per service from Cost Explorer, without credits and refunds, so it shows what the platform uses, not what the Free plan's credits cover. Cost Explorer charges $0.01 a request: about $0.30 a month.
 - **Athena** (`source = 'athena'`): queries in the `retail` workgroup, bytes scanned and their cost ($5 per TB, at least 10 MB per query). The bill shows Athena a day late and in total; this shows it per day, straight from the queries.

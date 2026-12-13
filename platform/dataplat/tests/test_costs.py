@@ -4,8 +4,8 @@ import boto3
 import polars as pl
 from botocore.stub import ANY, Stubber
 
-from retail import costs, ops
-from retail.lake import LocalStore
+from dataplat import costs, ops
+from dataplat.lake import LocalStore
 
 
 def test_cost_explorer_rows_are_per_day_and_service_before_credits():

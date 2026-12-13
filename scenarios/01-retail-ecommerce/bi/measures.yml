@@ -89,7 +89,7 @@ datasets:
       status: Status
       checked_day: Simulated day
   costs:
-    table: retail_costs
+    table: platform_costs
     schema: ops
     time_column: cost_date
     description: Daily AWS spend per service (before credits), and Athena usage.
