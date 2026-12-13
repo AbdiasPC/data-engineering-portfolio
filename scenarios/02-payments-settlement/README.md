@@ -1,7 +1,7 @@
 # 02 · Payments settlement
 
 **Market:** payments / financial services
-**Status:** not started
+**Status:** designed, not built yet: see the [design and execution plan](DESIGN.md)
 
 ## Business problem
 
