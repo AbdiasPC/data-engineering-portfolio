@@ -30,10 +30,11 @@ from pathlib import Path
 
 import boto3
 
-from retail import awscreds, backfill
+from dataplat import awscreds
+from dataplat.lake import LocalStore, ObjectStore, S3Store, open_store
+from dataplat.state import open_state
+from retail import backfill
 from retail.extract import load_config
-from retail.lake import LocalStore, ObjectStore, S3Store, open_store
-from retail.state import open_state
 
 KEEP = ("ops/",)  # the run history of every project, in data_ops
 LOCAL_DIRS = ("ledger", "warehouse", "raw/clickstream")

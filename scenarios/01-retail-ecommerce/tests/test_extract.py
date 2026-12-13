@@ -11,13 +11,13 @@ import psycopg
 import pytest
 from moto import mock_aws
 
+from dataplat.lake import LocalStore, MissingInfrastructure, S3Store, open_store
+from dataplat.state import DynamoState, LocalState, LockedError, OwnershipError, open_state
 from desim import TruthLedger
 from retail.backfill import run
 from retail.extract import TableConfig, extract_all, extract_table, load_config
-from retail.lake import LocalStore, MissingInfrastructure, S3Store, open_store
 from retail.load_bronze import load_all, load_run
 from retail.replay import replay_days
-from retail.state import DynamoState, LocalState, LockedError, OwnershipError, open_state
 
 TODAY = date(2026, 12, 5)
 
@@ -459,11 +459,12 @@ def test_a_crash_mid_load_is_redone_next_time(conn, lake, local_state):
 @pytest.mark.postgres
 def test_every_hop_is_recorded_for_the_operations_monitor(conn, database_url, tmp_path,
                                                           monkeypatch):  # fmt: skip
-    from retail import load_bronze, ops
+    from dataplat import ops
+    from retail import load_bronze
     from retail.extract import main as extract_main
 
     url = f"file://{tmp_path / 'lake'}"
-    monkeypatch.setenv("RETAIL_EXECUTION_ID", "make-1")
+    monkeypatch.setenv("DATAPLAT_EXECUTION_ID", "make-1")
     extract_main(["--database-url", database_url, "--lake", url,
                   "--state", f"file://{tmp_path / 'state'}"])  # fmt: skip
     load_bronze.main(["--lake", url])
@@ -483,7 +484,7 @@ def test_every_hop_is_recorded_for_the_operations_monitor(conn, database_url, tm
     assert set(loaded["table_name"]) == {f"bronze_{t}" for t in tables}
     assert loaded["rows_out"].sum() == extract["rows_out"].sum()
 
-    monkeypatch.setenv("RETAIL_EXECUTION_ID", "make-2")  # nothing new to load
+    monkeypatch.setenv("DATAPLAT_EXECUTION_ID", "make-2")  # nothing new to load
     load_bronze.main(["--lake", url])
     again = ops.read_steps(lake, ops.step_keys(lake, execution_id="make-2"))
     assert set(again["status"]) == {"skipped"} and again.height == len(tables)

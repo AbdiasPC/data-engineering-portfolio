@@ -34,9 +34,9 @@ from datetime import UTC, datetime
 
 import polars as pl
 
+from dataplat.lake import MissingInfrastructure, ObjectStore, open_store
 from retail import ops
 from retail.extract import load_config
-from retail.lake import MissingInfrastructure, ObjectStore, open_store
 
 RAW = "raw/rds"
 BRONZE = "bronze/rds"

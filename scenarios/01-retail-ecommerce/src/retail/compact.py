@@ -43,8 +43,8 @@ from typing import Any
 
 import polars as pl
 
+from dataplat.lake import MissingInfrastructure, ObjectStore, open_store
 from retail import ops
-from retail.lake import MissingInfrastructure, ObjectStore, open_store
 
 BRONZE = "bronze/clickstream"
 REJECTS = "bronze/clickstream_rejects"
@@ -141,7 +141,7 @@ def compact_day(raw: ObjectStore, lake: ObjectStore, dt: str, keys: list[str],
     try:
         return _compact_day(raw, lake, dt, keys, run_id, force)
     except BaseException as error:
-        ops.tag(error, *ops.CLICKSTREAM_HOP)
+        ops.tag(error, *ops.clickstream_hop())
         raise
 
 
@@ -255,7 +255,7 @@ def main(argv: list[str] | None = None) -> None:
     with recorder.recording():
         results = compact_all(raw, lake, args.force, on_result=report)
         if not any(r.status == "compacted" for r in results):
-            recorder.add(ops.nothing_new("compact", *ops.CLICKSTREAM_HOP, recorder.started_at))
+            recorder.add(ops.nothing_new("compact", *ops.clickstream_hop(), recorder.started_at))
     if not results:
         print("No raw clickstream files found.")
     else:

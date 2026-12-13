@@ -29,12 +29,13 @@ FLOCI_ENV = $(if $(FLOCI),AWS_ENDPOINT_URL=$(FLOCI_ENDPOINT) AWS_ACCESS_KEY_ID=t
 	DUCKDB_S3_USE_SSL=false,)
 
 # Data operations monitor: every step of one make command is one execution
-# (Airflow uses its DAG run instead). See retail/ops.py.
-ifndef RETAIL_EXECUTION_ID
-RETAIL_EXECUTION_ID := make-$(shell date -u +%Y%m%dT%H%M%S)-$(shell od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+# (Airflow uses its DAG run instead). See platform/dataplat/src/dataplat/ops.py.
+ifndef DATAPLAT_EXECUTION_ID
+DATAPLAT_EXECUTION_ID := make-$(shell date -u +%Y%m%dT%H%M%S)-$(shell od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
 endif
-export RETAIL_EXECUTION_ID
-export RETAIL_ORCHESTRATOR ?= make
+export DATAPLAT_EXECUTION_ID
+export DATAPLAT_ORCHESTRATOR ?= make
+export DATAPLAT_PROJECT ?= retail
 REGION_ENV = $(if $(ON_AWS),AWS_DEFAULT_REGION=$(AWS_REGION))
 
 # Local warehouse built by dbt from the lake (silver and gold)
@@ -55,7 +56,7 @@ AWS_TF_PROFILE ?= portfolio-tf
 TF_AWS := platform/terraform/envs/aws
 TF_AWS_BOOTSTRAP := platform/terraform/envs/aws-bootstrap
 CATALOG_DATABASE ?= retail_lake
-# Monitoring tables of every project (retail_executions, ...): see retail/ops.py
+# Monitoring tables of every domain (retail_executions, ...) and the platform's costs
 OPS_DATABASE ?= data_ops
 ATHENA_WORKGROUP ?= retail
 # In CI the credentials come from OIDC, not a profile: run with AWS_TF_PROFILE=
@@ -183,7 +184,7 @@ monitor: ## Roll the recorded steps up into executions (on S3 also tables in the
 
 athena-check: ## On AWS: the reconciliation totals computed by Athena (compare with the warehouse)
 	@test -n "$(ON_AWS)" || { echo "Athena runs on AWS only: make athena-check ON_AWS=1"; exit 1; }
-	$(AWS_RUN_ENV) $(BIN)/python -m retail.athena --workgroup $(ATHENA_WORKGROUP) --database $(CATALOG_DATABASE)
+	$(AWS_RUN_ENV) $(BIN)/python -m dataplat.athena --workgroup $(ATHENA_WORKGROUP) --database $(CATALOG_DATABASE)
 
 floci-up: ## Start Floci, the local AWS emulator, on port 4566 (data kept in data/floci)
 	mkdir -p data/floci
@@ -409,11 +410,11 @@ runtime-up: platform-check runtime-env ## Build and start Airflow (RUNTIME_MODE=
 	$(COMPOSE) up --detach --wait $(AIRFLOW_SERVICES)
 	@# locally, tasks reach the store container by name
 	@$(if $(filter local,$(RUNTIME_MODE)),docker network connect retail_default retail-db 2>/dev/null || true)
-	@for dag in retail_daily retail_costs; do for i in $$(seq 1 24); do \
+	@for dag in retail_daily platform_costs; do for i in $$(seq 1 24); do \
 		$(AIRFLOW_EXEC) dags unpause $$dag >/dev/null 2>&1 && break; \
 		echo "Waiting for Airflow to load $$dag..."; sleep 5; \
 	done; done
-	@echo "Airflow is up ($(RUNTIME_MODE)); retail_daily and retail_costs are unpaused. UI: http://localhost:8080 (make runtime-logins)."
+	@echo "Airflow is up ($(RUNTIME_MODE)); retail_daily and platform_costs are unpaused. UI: http://localhost:8080 (make runtime-logins)."
 
 runtime-bi: platform-check runtime-env ## Start Superset with the retail dashboards (after the first run has built the warehouse)
 	@test -s data/warehouse/retail.duckdb || { echo "No warehouse yet: make airflow-trigger airflow-wait first"; exit 1; }

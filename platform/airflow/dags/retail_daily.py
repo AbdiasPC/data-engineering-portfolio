@@ -35,7 +35,7 @@ that day through every layer of the lake (raw, bronze, silver, gold):
   makes the run fail when any task failed, including one that failed without
   getting to record it (killed, out of memory): Airflow judges a run by its
   last tasks, and ``monitor`` alone could succeed.
-* ``heartbeat`` counts a run that finished with no failed task (``retail.alerts``).
+* ``heartbeat`` counts a run that finished with no failed task (``dataplat.alerts``).
   On AWS, an alarm emails when no run has counted for three hours: a stuck
   scheduler or a stopped VM sends nothing, so silence is the signal.
 
@@ -74,7 +74,7 @@ OPS_DATABASE = os.environ.get("RETAIL_OPS_DATABASE", "data_ops")  # every projec
 # DuckDB (dbt) reads S3 with keys only: on an S3 lake the task loads the current
 # session's short-lived keys into its own environment first. boto3 steps read
 # the session (AWS_PROFILE) directly.
-LOAD_KEYS = f'eval "$({BIN}/python -m retail.awscreds)" && ' if ON_S3 else ""
+LOAD_KEYS = f'eval "$({BIN}/python -m dataplat.awscreds)" && ' if ON_S3 else ""
 
 DBT_TARGET = "/tmp/dbt/target"  # dbt's build artifacts, not in the (read-only) project folder
 
@@ -86,7 +86,7 @@ DB = '"$RETAIL_DATABASE_URL"'
 # plain assignment, not `export X=$(...)`, so a failed read fails the task.)
 STORE_SECRET = os.environ.get("RETAIL_DATABASE_SECRET_ARN")
 LOAD_STORE_URL = (
-    f'RETAIL_DATABASE_URL="$({BIN}/python -m retail.awscreds database-url)"'
+    f'RETAIL_DATABASE_URL="$({BIN}/python -m dataplat.awscreds database-url)"'
     " && export RETAIL_DATABASE_URL && "
     if STORE_SECRET
     else ""
@@ -189,11 +189,11 @@ with DAG(
 
     # On AWS the alerts go to an SNS topic and a CloudWatch metric (write-env.sh
     # sets RETAIL_ALERTS_TOPIC_ARN and RETAIL_METRICS_NAMESPACE); elsewhere
-    # retail.alerts only prints what it would have sent.
+    # dataplat.alerts only prints what it would have sent.
     fail_if_a_task_failed = BashOperator(
         task_id="fail_if_a_task_failed",
         bash_command=(
-            f'{BIN}/python -m retail.alerts failed --run-id "$AIRFLOW_CTX_DAG_RUN_ID"; '
+            f'{BIN}/python -m dataplat.alerts failed --run-id "$AIRFLOW_CTX_DAG_RUN_ID"; '
             "echo 'a task failed: see its log and the executions table'; exit 1"
         ),
         trigger_rule=TriggerRule.ONE_FAILED,  # skipped when nothing failed
@@ -202,7 +202,7 @@ with DAG(
 
     heartbeat = BashOperator(
         task_id="heartbeat",
-        bash_command=f"{BIN}/python -m retail.alerts heartbeat",
+        bash_command=f"{BIN}/python -m dataplat.alerts heartbeat",
         trigger_rule=TriggerRule.NONE_FAILED,  # a skipped run (replay over) still counts
     )
 

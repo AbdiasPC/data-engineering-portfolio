@@ -4,9 +4,9 @@ import boto3
 import pytest
 from moto import mock_aws
 
+from dataplat.lake import LocalStore, open_store
+from dataplat.state import open_state
 from retail import restart
-from retail.lake import LocalStore, open_store
-from retail.state import open_state
 
 TABLES = ["orders", "customers"]
 

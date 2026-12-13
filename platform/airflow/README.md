@@ -26,7 +26,7 @@ replay_day ─▶ wait_for_lag ─┬─▶ extract_store ─▶ load_bronze ─
 
 Every task can be retried safely: a replay day is applied once, all or nothing; clickstream files are rewritten byte for byte; the extraction commits its watermark only after its raw manifest; bronze loads each landed run once; dbt rebuilds from bronze; publishing overwrites each table's single file. Runs never overlap (`max_active_runs=1`), because days must be applied in order and DuckDB has a single writer.
 
-A second DAG, **`retail_costs`**, runs once a day at 06:30 UTC: one task, `collect_costs`, writes the last three days of the AWS bill (Cost Explorer, by service) and of Athena's queries to `retail_costs` in `data_ops`. Off AWS it has nothing to collect and succeeds.
+A second DAG, **`platform_costs`**, runs once a day at 06:30 UTC: one task, `collect_costs`, writes the last three days of the AWS bill (Cost Explorer, by service) and of Athena's queries to `retail_costs` in `data_ops`. Off AWS it has nothing to collect and succeeds.
 
 ## Run it
 
@@ -42,9 +42,9 @@ After changing the DAG or the pipeline, merge to `main` and run `make vm-deploy`
 
 ### Credentials on AWS
 
-- **AWS:** containers use the VM role's credentials from the instance metadata service, rotated by AWS. boto3 steps (extract, compact, publish, monitor) read them directly. `dbt` reads S3 through DuckDB, which only takes keys, so that task first loads the current ones into its own environment (`python -m retail.awscreds`). They're never written to a log.
-- **Alerts:** `retail.alerts` publishes to the topic and the metric with the same role. Their names come from `RETAIL_ALERTS_TOPIC_ARN` and `RETAIL_METRICS_NAMESPACE` (written by `write-env.sh`); left empty, as in CI and on a laptop, the tasks print that nothing was sent and succeed.
-- **The store:** RDS keeps the password in Secrets Manager and rotates it. `replay_day` and `extract_store` read the current one when they start (`python -m retail.awscreds database-url`) into their own environment. A failed read fails the task.
+- **AWS:** containers use the VM role's credentials from the instance metadata service, rotated by AWS. boto3 steps (extract, compact, publish, monitor) read them directly. `dbt` reads S3 through DuckDB, which only takes keys, so that task first loads the current ones into its own environment (`python -m dataplat.awscreds`). They're never written to a log.
+- **Alerts:** `dataplat.alerts` publishes to the topic and the metric with the same role. Their names come from `RETAIL_ALERTS_TOPIC_ARN` and `RETAIL_METRICS_NAMESPACE` (written by `write-env.sh`); left empty, as in CI and on a laptop, the tasks print that nothing was sent and succeed.
+- **The store:** RDS keeps the password in Secrets Manager and rotates it. `replay_day` and `extract_store` read the current one when they start (`python -m dataplat.awscreds database-url`) into their own environment. A failed read fails the task.
 
 ## How it fits together
 

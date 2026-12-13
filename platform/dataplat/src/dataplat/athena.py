@@ -3,7 +3,7 @@
 The workgroup (created by Terraform) decides where results go and caps how
 much data one query may scan, so this needs no S3 settings of its own.
 
-    python -m retail.athena --workgroup retail --database retail_lake \\
+    python -m dataplat.athena --workgroup retail --database retail_lake \\
         "SELECT round(sum(gmv), 2) AS gmv FROM fact_order_items"
 
 ``make athena-check ON_AWS=1`` runs the reconciliation query below: the same

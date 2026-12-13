@@ -48,7 +48,7 @@ flowchart LR
 
 ```
 simulator/   shared, deterministic data simulator with a truth ledger and fault injection
-platform/    shared infrastructure: local AWS emulator, orchestration, Terraform modules
+platform/    shared infrastructure and code: dataplat (the Python every domain runs on), orchestration, Terraform modules
 scenarios/   one self-contained project per business case
 docs/        case-study template for the portfolio website (not published yet)
 ```

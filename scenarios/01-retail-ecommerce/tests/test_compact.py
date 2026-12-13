@@ -8,10 +8,10 @@ import pytest
 from moto import mock_aws
 from test_clickstream import synthetic_shop
 
+from dataplat.lake import LocalStore, open_store
 from desim import TruthLedger, simulate_day
 from retail.clickstream import FAULTS, Clickstream, FileSink, read_events
 from retail.compact import BRONZE, REJECTS, SCHEMA, compact_all, read_bronze
-from retail.lake import LocalStore, open_store
 
 
 @pytest.fixture

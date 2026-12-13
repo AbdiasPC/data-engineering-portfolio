@@ -237,8 +237,8 @@ def test_sessions_are_not_written_as_events(shop, tmp_path):
 
 def test_lake_landing_gets_the_same_files_as_a_folder(shop, tmp_path):
     """StoreSink lands in the lake's raw zone exactly what FileSink writes locally."""
+    from dataplat.lake import LocalStore
     from retail.clickstream import StoreSink
-    from retail.lake import LocalStore
 
     folder, lake = tmp_path / "folder", LocalStore(tmp_path / "lake" / "raw" / "clickstream")
     for sink in (FileSink(folder), StoreSink(lake)):

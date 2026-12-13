@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 import boto3
 from botocore.exceptions import ClientError
 
-from retail.lake import MissingInfrastructure
+from dataplat.lake import MissingInfrastructure
 
 LOCK_TTL = timedelta(minutes=20)
 

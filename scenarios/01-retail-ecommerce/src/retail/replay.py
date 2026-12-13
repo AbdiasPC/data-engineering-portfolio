@@ -35,11 +35,11 @@ import numpy as np
 import polars as pl
 import psycopg
 
+from dataplat.lake import ObjectStore, open_store
 from desim import DayResult, SimClock, TruthLedger, simulate_day
 from retail.backfill import COLUMNS, to_store
 from retail.clickstream import FAULTS as CLICKSTREAM_FAULTS
 from retail.clickstream import Clickstream, FileSink, StoreSink
-from retail.lake import ObjectStore, open_store
 from retail.olist import load_olist
 from retail.timeline import orders_as_of, shift_frames, status_events
 

@@ -10,8 +10,8 @@ import polars as pl
 import pytest
 from moto import mock_aws
 
-from retail.lake import LocalStore, MissingInfrastructure, S3Store
-from retail.publish import publish, table_key, to_column
+from dataplat.lake import LocalStore, MissingInfrastructure, S3Store
+from dataplat.publish import publish, table_key, to_column
 
 
 @pytest.fixture
@@ -181,7 +181,7 @@ def page(rows, names=None):
 
 
 def test_athena_query_waits_and_reads_every_page():
-    from retail.athena import run_query
+    from dataplat.athena import run_query
 
     athena = FakeAthena(pages=[page([["gmv"], ["31.75"]], names=["gmv"]), page([["12.00"]])])
     names, rows, scanned = run_query(
@@ -195,7 +195,7 @@ def test_athena_query_waits_and_reads_every_page():
 
 
 def test_athena_query_failure_says_why():
-    from retail.athena import run_query
+    from dataplat.athena import run_query
 
     with pytest.raises(RuntimeError, match="failed: scan limit exceeded"):
         run_query(
@@ -207,8 +207,8 @@ def test_raw_and_bronze_are_cataloged_with_one_partition_per_finished_run(wareho
     """Athena sees every layer; a crashed run (no manifest) never shows up."""
     import gzip as _gzip
 
+    from dataplat.lake import open_store
     from retail.extract import _frame, _to_jsonl_gz, encode_schema
-    from retail.lake import open_store
     from retail.load_bronze import load_all
 
     boto3.client("s3").create_bucket(Bucket="lake")
@@ -231,8 +231,10 @@ def test_raw_and_bronze_are_cataloged_with_one_partition_per_finished_run(wareho
     load_all(lake)
     lake.put("raw/clickstream/dt=2026-12-08/hour=10/events-2026-12-08-10.json.gz", b"")
 
-    publish(warehouse, lake, "retail_lake", glue=glue)
-    publish(warehouse, lake, "retail_lake", glue=glue)  # a rerun adds nothing twice
+    from retail.catalog import landing_tables
+
+    publish(warehouse, lake, "retail_lake", glue=glue, landing=landing_tables)
+    publish(warehouse, lake, "retail_lake", glue=glue, landing=landing_tables)  # nothing twice
 
     def partitions(name):
         pages = glue.get_paginator("get_partitions").paginate(
@@ -254,9 +256,9 @@ def test_raw_and_bronze_are_cataloged_with_one_partition_per_finished_run(wareho
 
 def test_raw_columns_survive_an_empty_newest_run(aws):
     """Same-day runs sort by random run id; an empty one (no columns) must not hide the table."""
+    from dataplat.lake import open_store
     from retail.catalog import landing_tables
     from retail.extract import _frame, _to_jsonl_gz
-    from retail.lake import open_store
 
     boto3.client("s3").create_bucket(Bucket="lake")
     lake = open_store("s3://lake")
@@ -285,10 +287,10 @@ def test_raw_columns_survive_an_empty_newest_run(aws):
 
 
 def test_publishing_records_one_step_per_table_for_the_monitor(tmp_path, warehouse, monkeypatch):
-    from retail import ops
+    from dataplat import ops
     from retail.publish import main
 
-    monkeypatch.setenv("RETAIL_EXECUTION_ID", "make-1")
+    monkeypatch.setenv("DATAPLAT_EXECUTION_ID", "make-1")
     monkeypatch.setattr("sys.argv", ["publish", "--warehouse", str(warehouse),
                                      "--lake", f"file://{tmp_path / 'lake'}"])  # fmt: skip
     main()
